@@ -1,15 +1,17 @@
 """Credit Spend Reporting backend.
 
-Serves the month data computed by credit_usage_report.report_json() so the app
-page draws the same numbers as the standalone report, with native components.
+Serves period data (week, month, year) computed by credit_usage_report so the app page draws the
+same numbers as the standalone report, with native components.
 
-GET /health                         unsigned liveness probe
-GET /api/data?month=YYYY-MM         JSON; month defaults to now. 400 outside 2026-02 .. current month.
-                                    ETag + Last-Modified; honors If-None-Match / If-Modified-Since (304).
+GET /health                          unsigned liveness probe
+GET /api/data?range=week|month|year&start=<id>&sessions_offset=N&sessions_limit=N
+    week start YYYY-MM-DD (a Monday) | month YYYY-MM | year YYYY; default: the current period.
+    400 when malformed or outside [earliest, latest] (earliest = the period holding the first ledger
+    day, latest = the current one). ETag + Last-Modified; honors If-None-Match / If-Modified-Since
+    (304). Order of checks: 401, 400, 304, 200.
 
-Closed months are cached on disk (see "Closed-month cache"); the current month is always recomputed.
-
-Every route but /health requires the gateway's X-KiroCrew-Proxy signature.
+Closed periods are cached on disk as full-fidelity aggregates (see "Cache"); the current period is
+always recomputed. Every route but /health requires the gateway's X-KiroCrew-Proxy signature.
 """
 import datetime
 import email.utils
@@ -41,24 +43,34 @@ def _load_report():
     return credit_usage_report
 
 
-EARLIEST = (2026, 2)  # first month the app offers
+# --- Periods ----------------------------------------------------------------------------------
+# GET /api/data?range=week|month|year&start=<id>&sessions_offset=N&sessions_limit=N
+#   week  start = the Monday (YYYY-MM-DD, Mon-Sun, Pacific dates)
+#   month start = YYYY-MM (or YYYY-MM-01)        year start = YYYY (calendar year)
+# Bounds come from the ledger itself: earliest = the period holding the first day file, latest = the
+# current period (Pacific date). Anything outside, or malformed, is a 400.
+DEFAULT_LIMIT = 100
+MAX_LIMIT = 500
 
 
-def parse_month(arg):
-    """'YYYY-MM' (default: current month) -> (year, month); ValueError when malformed or out of range."""
-    today = datetime.date.today()
-    if not arg:
-        return today.year, today.month
-    m = re.fullmatch(r"(\d{4})-(\d{2})", arg.strip())
-    if not m or not 1 <= int(m.group(2)) <= 12:
-        raise ValueError(f"month must be YYYY-MM, got {arg!r}")
-    ym = (int(m.group(1)), int(m.group(2)))
-    if ym < EARLIEST or ym > (today.year, today.month):
-        raise ValueError(f"month must be between {EARLIEST[0]}-{EARLIEST[1]:02d} and {today.year}-{today.month:02d}")
-    return ym
+def parse_request(cur, q):
+    """-> (level, start_date, offset, limit); ValueError (a 400) when anything is malformed or out of bounds."""
+    one = lambda k: (q.get(k) or [None])[0]
+    level = one("range") or "month"
+    start = cur.parse_period(level, one("start"), cur.today_pacific())
+    nums = []
+    for key, default, lo, hi in (("sessions_offset", 0, 0, 10 ** 9), ("sessions_limit", DEFAULT_LIMIT, 1, MAX_LIMIT)):
+        raw = one(key)
+        if raw is None:
+            nums.append(default)
+            continue
+        if not re.fullmatch(r"\d{1,9}", raw) or not lo <= int(raw) <= hi:
+            raise ValueError(f"{key} must be an integer between {lo} and {hi}")
+        nums.append(int(raw))
+    return level, start, nums[0], nums[1]
 
 
-# --- Closed-month cache -----------------------------------------------------
+# --- Cache ------------------------------------------------------------------------------------
 # Crew gives an app its own data dir, ~/.kiro/crew/apps/<name>/data/ (manager.app_data_dir). It
 # is not exported to Python backends under a documented env var, so resolve it the way the
 # built-in design-tweak backend does: KIROCREW_APP_DATA_DIR / KIROCREW_APP_DATA if set, else
@@ -73,73 +85,28 @@ def _data_dir():
 
 
 CACHE_DIR = os.path.join(_data_dir(), "cache")
-CACHE_VERSION = 1  # bump when the cached payload shape changes
+CACHE_VERSION = 2  # bump when the cached aggregate's shape changes
+# What a cache entry holds: cur.collect()'s FULL-FIDELITY aggregate (raw agent names, every
+# model/surface/user, every session row with per-day, and for weeks per-hour, credits). Nothing
+# data-losing happens before the write: the top-N agent fold, colour slots, pie buckets, the
+# year's session cut and pagination are all applied at read time.
+_VIEWS = {}      # small in-process memo of finished closed-period payloads (before pagination)
+_VIEWS_MAX = 12
 
 
-def _month_bounds(year, mon):
-    """Local-time epoch [start, end) of a month."""
-    start = datetime.datetime(year, mon, 1)
-    end = datetime.datetime(year + (mon == 12), mon % 12 + 1, 1)
-    return start.timestamp(), end.timestamp()
+def _wire_caches(cur):
+    """Point the report module's own caches (subagent parents, per-file agent totals) at our data dir."""
+    cur.SUBMAP_CACHE = os.path.join(CACHE_DIR, "subagent-parents.json")
+    cur.AGENT_TOTALS_CACHE = os.path.join(CACHE_DIR, "agent-totals.json")
 
 
-def _stat_set(patterns, end_ts):
-    """(count, newest mtime) over files matching patterns whose mtime is before end_ts."""
-    n, newest = 0, 0.0
-    for pat in patterns:
-        for path in glob.glob(pat):
-            try:
-                m = os.stat(path).st_mtime
-            except OSError:
-                continue
-            if m < end_ts:
-                n += 1
-                newest = max(newest, m)
-    return n, newest
+def _cache_path(level, pid):
+    return os.path.join(CACHE_DIR, f"{level}-{pid}.json")
 
 
-def fingerprint(cur, year, mon):
-    """(key, newest_mtime) for a closed month. Changes when any input the report reads changes.
-
-    Ledger: every file of that month (all of them, whatever their mtime). Session headers and
-    transcripts, workflow runs, subagent state: files last modified before the month ended.
-    A later write moves a file's mtime past the month end, so it leaves the set and the count
-    drops, which invalidates. shortcut: a session file CREATED after the month ended is ignored
-    (it cannot change a closed month's ledger rows), and the report script's size/mtime is
-    included so a code change invalidates too.
-    """
-    _, end_ts = _month_bounds(year, mon)
-    led = glob.glob(os.path.join(cur.LEDGER_DIR, f"{year:04d}-{mon:02d}-*.jsonl"))
-    parts, newest = [], 0.0
-    for path in sorted(led):
-        try:
-            st = os.stat(path)
-        except OSError:
-            continue
-        parts.append((os.path.basename(path), st.st_mtime_ns, st.st_size))
-        newest = max(newest, st.st_mtime)
-    sess = _stat_set([os.path.join(cur.SESSIONS_DIR, "dashboard_*.jsonl"),
-                      os.path.join(cur.SESSIONS_DIR, "slack_*.jsonl")], end_ts)
-    wf = _stat_set([os.path.join(cur.WF_RUNS_DIR, "wf_*.json")], end_ts)
-    sub = _stat_set([os.path.join(cur.SUBAGENTS_DIR, "*", "*.json")], end_ts)
+def _cache_read(level, pid, fp):
     try:
-        st = os.stat(cur.__file__)
-        code = (st.st_mtime_ns, st.st_size)
-    except OSError:
-        code = (0, 0)
-    for n, m in (sess, wf, sub):
-        newest = max(newest, m)
-    key = json.dumps([CACHE_VERSION, year, mon, parts, sess, wf, sub, code], sort_keys=True)
-    return hashlib.sha256(key.encode()).hexdigest(), newest
-
-
-def _cache_path(year, mon):
-    return os.path.join(CACHE_DIR, f"month-{year:04d}-{mon:02d}.json")
-
-
-def _cache_read(year, mon, fp):
-    try:
-        with open(_cache_path(year, mon), encoding="utf-8") as fh:
+        with open(_cache_path(level, pid), encoding="utf-8") as fh:
             entry = json.load(fh)
         if entry.get("fp") == fp and isinstance(entry.get("data"), dict):
             return entry["data"]
@@ -148,7 +115,7 @@ def _cache_read(year, mon, fp):
     return None
 
 
-def _cache_write(year, mon, fp, data):
+def _cache_write(level, pid, fp, data):
     tmp = None
     try:
         os.makedirs(CACHE_DIR, mode=0o700, exist_ok=True)
@@ -157,7 +124,7 @@ def _cache_write(year, mon, fp, data):
             json.dump({"fp": fp, "computed_at": time.time(), "data": data}, fh)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, _cache_path(year, mon))  # atomic
+        os.replace(tmp, _cache_path(level, pid))  # atomic
         tmp = None
     except OSError:
         pass  # cache is best effort
@@ -169,52 +136,227 @@ def _cache_write(year, mon, fp, data):
                 pass
 
 
-def _compute(cur, year, mon):
+class Ctx:
+    """Everything a request reads once: today, the ledger listing, one stat pass over the session,
+    workflow and subagent files, and the subagent parent map (incremental, see the report module)."""
+
+    def __init__(self, cur):
+        self.cur = cur
+        self.today = cur.today_pacific()
+        self.days = cur.ledger_days()
+        self.parents = cur.build_subagent_parent_map()
+        self.sub_ids = dict(cur.SUBMAP_LEDGER_SUBS)
+        self.sess = self._mtimes([os.path.join(cur.SESSIONS_DIR, "dashboard_*.jsonl"),
+                                  os.path.join(cur.SESSIONS_DIR, "slack_*.jsonl")])
+        self.wf = self._mtimes([os.path.join(cur.WF_RUNS_DIR, "wf_*.json")])
+        self.sub = self._mtimes([os.path.join(cur.SUBAGENTS_DIR, "*", "*.json")])
+        try:
+            st = os.stat(cur.__file__)
+            self.code = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            self.code = (0, 0)
+
+    @staticmethod
+    def _mtimes(patterns):
+        out = []
+        for pat in patterns:
+            for path in glob.glob(pat):
+                try:
+                    out.append(os.stat(path).st_mtime)
+                except OSError:
+                    continue
+        return out
+
+
+def _count_before(mtimes, end_ts):
+    old = [m for m in mtimes if m < end_ts]
+    return len(old), max(old, default=0.0)
+
+
+def fingerprint(ctx, level, start):
+    """(key, newest_mtime) for a closed week or month. Changes when any input the report reads changes.
+
+    Ledger: every file of the period (name, mtime, size). Session headers and transcripts, workflow
+    runs, subagent state: files last modified before the period ended (a later write moves a file's
+    mtime past the end, so it leaves the set and the count drops). Subagent parents: the resolved
+    parent (or none) of every subagent id that has spend in the period, so a parent found later
+    invalidates exactly the periods it affects. The report script's size/mtime is included.
+    The agent set is NOT part of it: entries are agent-independent, the set is applied on read.
+    shortcut: a session file CREATED after the period ended is ignored (it cannot change a closed
+    period's ledger rows).
+    """
+    cur = ctx.cur
+    end = cur.period_end(level, start)
+    end_ts = datetime.datetime(end.year, end.month, end.day).timestamp()
+    parts, newest, subs = [], 0.0, {}
+    for ds in ctx.days:
+        if not start.isoformat() <= ds < end.isoformat():
+            continue
+        name = ds + ".jsonl"
+        try:
+            st = os.stat(os.path.join(cur.LEDGER_DIR, name))
+        except OSError:
+            continue
+        parts.append((name, st.st_mtime_ns, st.st_size))
+        newest = max(newest, st.st_mtime)
+        for sid in ctx.sub_ids.get(name, ()):
+            subs[sid] = ctx.parents.get(sid)
+    sess, wf, sub = (_count_before(m, end_ts) for m in (ctx.sess, ctx.wf, ctx.sub))
+    newest = max(newest, sess[1], wf[1], sub[1])
+    key = json.dumps([CACHE_VERSION, level, start.isoformat(), parts, sess, wf, sub, sorted(subs.items()), ctx.code],
+                     sort_keys=True)
+    return hashlib.sha256(key.encode()).hexdigest(), newest
+
+
+def is_closed(ctx, level, start):
+    return ctx.cur.period_end(level, start) <= ctx.today
+
+
+def _months(year):
+    return [datetime.date(year, m, 1) for m in range(1, 13)]
+
+
+def period_fp(ctx, level, start):
+    """(fp, newest) of a CLOSED period without computing anything. A year is its twelve months."""
+    if level != "year":
+        return fingerprint(ctx, level, start)
+    fps, newest = [], 0.0
+    for ms in _months(start.year):
+        fp, n = fingerprint(ctx, "month", ms)
+        fps.append(fp)
+        newest = max(newest, n)
+    return hashlib.sha256(json.dumps([CACHE_VERSION, "year", start.year, fps]).encode()).hexdigest(), newest
+
+
+def _fresh(cur, start, end, hourly):
     cur._HEADERS = None  # re-read session headers
-    return cur.report_json(year, mon)
+    return cur.collect(start, end, hourly)
 
 
-def _decorate(data):
-    t = datetime.date.today()
-    data["earliest"] = f"{EARLIEST[0]}-{EARLIEST[1]:02d}"
-    data["latest"] = f"{t.year}-{t.month:02d}"
+def _closed_agg(ctx, level, start):
+    cur = ctx.cur
+    fp, _ = fingerprint(ctx, level, start)
+    pid = cur.period_id(level, start)
+    agg = _cache_read(level, pid, fp)
+    if agg is None:
+        agg = _fresh(cur, start, cur.period_end(level, start), level == "week")
+        if agg["day"]:  # an empty period (before the ledger starts) is free to rebuild
+            _cache_write(level, pid, fp, agg)
+    return agg
+
+
+def get_agg(ctx, level, start):
+    """Full-fidelity aggregate of a period. Closed week/month: from the disk cache when valid. The open
+    period is always computed now. A year is merged from its months (closed ones from the cache, the
+    current one fresh), which is exactly equal to a one-pass computation of the year."""
+    cur = ctx.cur
+    if level != "year":
+        if is_closed(ctx, level, start):
+            return _closed_agg(ctx, level, start)
+        return _fresh(cur, start, cur.period_end(level, start), level == "week")
+    parts = []
+    for ms in _months(start.year):
+        if ms > ctx.today:
+            break
+        if is_closed(ctx, "month", ms):
+            parts.append(_closed_agg(ctx, "month", ms))
+        else:
+            parts.append(_fresh(cur, ms, cur.period_end("month", ms), False))
+    agg = cur.merge_aggs(parts)
+    agg["start"], agg["end"] = start.isoformat(), cur.period_end("year", start).isoformat()
+    return agg
+
+
+def _agent_set(cur):
+    return cur.discover_top_agents(cur.DEFAULT_TOP_N) or ["kirocrew"]
+
+
+def view_of(ctx, level, start, closed, fp, agents):
+    """The period's payload before pagination. Bucketing happens here, with the agent set of NOW."""
+    cur = ctx.cur
+    key = (level, start, fp, tuple(agents)) if closed else None
+    if key and key in _VIEWS:
+        return _VIEWS[key]
+    agg = get_agg(ctx, level, start)
+    cur.set_agent_set(agents)
+    data = cur.data_json(cur.view_data(agg, level))
+    end = cur.period_end(level, start)
+    lo, hi = cur.period_bounds(level, ctx.today, ctx.days)
+    data.update({"range": level, "start": start.isoformat(), "end": end.isoformat(),
+                 "resolution": {"week": "hour", "month": "day", "year": "month"}[level],
+                 "earliest": cur.period_id(level, lo), "latest": cur.period_id(level, hi),
+                 "hourly": level == "week", "today": ctx.today.isoformat(),
+                 "first_day": ctx.days[0] if ctx.days else None})
+    if level == "month":
+        data["month"] = cur.period_id(level, start)
+    if key:
+        if len(_VIEWS) >= _VIEWS_MAX:
+            _VIEWS.pop(next(iter(_VIEWS)))
+        _VIEWS[key] = data
     return data
 
 
-def is_closed(year, mon):
-    t = datetime.date.today()
-    return (year, mon) < (t.year, t.month)
+def paginate(rows, offset, limit):
+    """-> (page rows, first row index, next offset or None). Pages break only between top-level rows,
+    so children stay with their parent. A table of <= limit rows is returned whole."""
+    total = len(rows)
+    if total <= limit and offset == 0:
+        return rows, 0, None
+    starts = [i for i, r in enumerate(rows) if not r.get("depth")] + [total]
+    first = next((s for s in starts if s >= offset), total)
+    end = first
+    for s in starts:
+        if s <= first:
+            continue
+        if end > first and s - first > limit:
+            break
+        end = s
+    return rows[first:end], first, (end if end < total else None)
 
 
-def month_etag(month):
-    """For a closed month: (etag, last_modified_epoch) from the fingerprint alone, no compute. Else None."""
+def page_of(view, offset, limit):
+    page, first, nxt = paginate(view["sessions"], offset, limit)
+    out = dict(view)
+    out.update({"sessions": page, "sessions_total": len(view["sessions"]), "sessions_offset": first,
+                "sessions_limit": limit, "sessions_next": nxt})
+    return out
+
+
+def _etag(*parts):
+    return '"%s"' % hashlib.sha256(":".join(str(p) for p in parts).encode()).hexdigest()[:32]
+
+
+def period_etag(level, start, offset, limit):
+    """For a closed period: (etag, last_modified_epoch) from the fingerprint alone, no compute. Else None."""
     cur = _load_report()
-    year, mon = parse_month(month)
-    if not is_closed(year, mon):
-        return None
-    fp, newest = fingerprint(cur, year, mon)
-    t = datetime.date.today()
-    # `latest` is part of the body, so it is part of the validator.
-    return '"%s"' % hashlib.sha256(f"{fp}:{t.year}-{t.month:02d}".encode()).hexdigest()[:32], newest
-
-
-def build_data(month):
-    """-> (data, etag, last_modified_epoch, closed). Closed months come from the disk cache when valid."""
-    cur = _load_report()
-    year, mon = parse_month(month)
+    _wire_caches(cur)
     with LOCK:
-        if is_closed(year, mon):
-            fp, newest = fingerprint(cur, year, mon)
-            data = _cache_read(year, mon, fp)
-            if data is None:
-                data = _compute(cur, year, mon)
-                _cache_write(year, mon, fp, data)
-            data = _decorate(dict(data))
-            etag, _ = month_etag(month)
-            return data, etag, newest, True
-        data = _decorate(_compute(cur, year, mon))
+        ctx = Ctx(cur)
+        if not is_closed(ctx, level, start):
+            return None
+        fp, newest = period_fp(ctx, level, start)
+        agents = _agent_set(cur)
+        lo, hi = cur.period_bounds(level, ctx.today, ctx.days)
+        # earliest/latest/today are part of the body, so they are part of the validator.
+        return _etag(level, start, fp, ",".join(agents), lo, hi, ctx.today, offset, limit), newest
+
+
+def build_data(level, start, offset=0, limit=DEFAULT_LIMIT):
+    """-> (data, etag, last_modified_epoch, closed)."""
+    cur = _load_report()
+    _wire_caches(cur)
+    with LOCK:
+        ctx = Ctx(cur)
+        if is_closed(ctx, level, start):
+            fp, newest = period_fp(ctx, level, start)
+            agents = _agent_set(cur)
+            view = view_of(ctx, level, start, True, fp, agents)
+            lo, hi = cur.period_bounds(level, ctx.today, ctx.days)
+            etag = _etag(level, start, fp, ",".join(agents), lo, hi, ctx.today, offset, limit)
+            return page_of(view, offset, limit), etag, newest, True
+        data = page_of(view_of(ctx, level, start, False, None, _agent_set(cur)), offset, limit)
     body = json.dumps(data).encode("utf-8")
-    return data, '"%s"' % hashlib.sha256(body).hexdigest()[:32], time.time(), False
+    return data, _etag("open", level, start, offset, limit, hashlib.sha256(body).hexdigest()), time.time(), False
 
 
 def _not_modified(handler, etag, last_mod):
@@ -259,12 +401,12 @@ class Handler(BaseHTTPRequestHandler):
         if url.path.endswith("/data"):
             q = parse_qs(url.query)
             try:
-                month = (q.get("month") or [None])[0]
-                parse_month(month)  # 400 before any 304
-                pre = month_etag(month)  # closed month: validate without computing
+                cur = _load_report()
+                level, start, offset, limit = parse_request(cur, q)  # 400 before any 304
+                pre = period_etag(level, start, offset, limit)  # closed period: validate without computing
                 if pre and _not_modified(self, *pre):
                     return self._send(304, b"", "application/json", etag=pre[0], last_mod=pre[1], closed=True)
-                data, etag, last_mod, closed = build_data(month)
+                data, etag, last_mod, closed = build_data(level, start, offset, limit)
             except ValueError as e:
                 return self._send(400, json.dumps({"error": str(e)}).encode(), "application/json")
             if _not_modified(self, etag, last_mod):

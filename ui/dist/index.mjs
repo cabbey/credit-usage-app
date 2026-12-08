@@ -1,23 +1,101 @@
 // Credit Spend Reporting page. Plain ESM, no build step: react, the app SDK and its
 // ui components come from the dashboard import map. The backend returns JSON
-// (GET /api/data); every chart is inline SVG coloured from the host theme tokens.
+// (GET /api/data?range=week|month|year&start=...); every chart is inline SVG coloured
+// from the host theme tokens.
 import { createElement as h, Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { useAppApi } from "@kirocrew/app-sdk";
 import { Card, CardTitle, Btn, StatCard, ContentSkeleton } from "@kirocrew/app-sdk/ui";
 
 const BASE = "/apps/credit-usage-app/api";
-const EARLIEST = "2026-02";
-const pad = (n) => String(n).padStart(2, "0");
-const fmtYM = (y, m) => `${y}-${pad(m)}`;
-const curYM = () => { const d = new Date(); return fmtYM(d.getFullYear(), d.getMonth() + 1); };
-const shift = (ym, d) => {
-  let y = +ym.slice(0, 4), m = +ym.slice(5) + d;
-  while (m < 1) { m += 12; y -= 1; }
-  while (m > 12) { m -= 12; y += 1; }
-  return fmtYM(y, m);
+const LEVELS = ["week", "month", "year"];
+
+// Every user-visible string lives here (one place for a later translation pass). Entries keyed by
+// level ("week" | "month" | "year") or resolution ("hour" | "day" | "month") change wording with it.
+const STR = {
+  app: "Credit Spend Reporting",
+  levels: { week: "Week", month: "Month", year: "Year" },
+  levelPicker: "Zoom level",
+  prev: { week: "Previous week", month: "Previous month", year: "Previous year" },
+  next: { week: "Next week", month: "Next month", year: "Next year" },
+  thisPeriod: { week: "This week", month: "This month", year: "This year" },
+  intro: "Credit spend recorded by this gateway only; excludes IDE, CLI and web use.",
+  creditsThis: { week: "Credits this week", month: "Credits this month", year: "Credits this year" },
+  activeDays: "Active days",
+  avgPerActive: "Average per active day",
+  busiest: { week: "Busiest hour", month: "Busiest day", year: "Busiest month" },
+  none: "none",
+  glance: { week: "Week at a glance", month: "Month at a glance", year: "Year at a glance" },
+  glanceSub: { week: "share of the week's credits", month: "share of the month's credits", year: "share of the year's credits" },
+  glanceTail: "; slice colours match the bar charts below",
+  pieAria: { week: "Share of the week's credits by ", month: "Share of the month's credits by ", year: "Share of the year's credits by " },
+  by: "by ",
+  perSlot: { hour: "credits per hour", day: "credits per day", month: "credits per month" },
+  stackedBy: ", stacked by ",
+  cumulativeNote: "; line = running cumulative total (right axis)",
+  yAxis: { hour: "credits/hour", day: "credits/day", month: "credits/month" },
+  cumulative: "cumulative",
+  sections: {
+    agent: ["By agent", "who spent it", "agent"],
+    surface: ["By surface", "where it ran", "surface"],
+    model: ["By model", "", "model (blank/auto = server-side dynamic selection)"],
+    user: ["By user", "who asked for it", "initiating user (scheduled = cron, system = background housekeeping, unknown = no durable signal; children inherit their creator's user)"],
+  },
+  sessTitle: { week: "By session \u2014 which conversation", month: "By session \u2014 which conversation", year: "Top sessions by spend" },
+  sessBlurb: "one row per conversation; subagents are chained into the session that spawned them. The bar splits each session's spend by agent (same colours as the by-agent chart).",
+  sessBlurbYear: " In the year view sessions are a flat roll-up sorted by spend.",
+  th: { session: "Session", active: "Active", credits: "Credits" , bar: "Spend by agent" },
+  pct: { week: "% wk.", month: "% mo.", year: "% yr." },
+  showing: "showing ",
+  of: " of ",
+  loadMore: "Load more",
+  loadingMore: "Loading\u2026",
+  loadFail: "Could not load more: ",
+  slotTotal: { hour: "hour total: ", day: "day total: ", month: "month total: " },
+  cumulativeTip: "cumulative: ",
+  forked: "forked from", dispatched: "dispatched by", workflowRun: "workflow run launched by",
+  nested: "nested under", sessionAbove: " the session above", conductor: "conductor",
+  barColour: "bar colour in the effort row",
+  loadError: "Could not load the report: ",
+  openPrefix: "Open ",
 };
-const monthLabel = (ym) => new Date(+ym.slice(0, 4), +ym.slice(5) - 1, 1)
-  .toLocaleString(undefined, { month: "long", year: "numeric" });
+
+const pad = (n) => String(n).padStart(2, "0");
+const utc = (isoDate) => new Date(isoDate.slice(0, 10) + "T00:00:00Z");
+const isoOf = (d) => d.toISOString().slice(0, 10);
+const addDays = (isoDate, n) => isoOf(new Date(utc(isoDate).getTime() + n * 86400000));
+const mondayOf = (isoDate) => addDays(isoDate, -((utc(isoDate).getUTCDay() + 6) % 7)); // Mon-Sun weeks
+// A period id: week = its Monday (YYYY-MM-DD), month = YYYY-MM, year = YYYY.
+const pid = (level, isoDate) => (level === "week" ? mondayOf(isoDate) : level === "month" ? isoDate.slice(0, 7) : isoDate.slice(0, 4));
+const shiftId = (level, id, dir) => {
+  if (level === "week") return addDays(id, 7 * dir);
+  if (level === "year") return String(+id + dir);
+  const t = +id.slice(0, 4) * 12 + (+id.slice(5) - 1) + dir;
+  return `${Math.floor(t / 12)}-${pad((t % 12) + 1)}`;
+};
+const fmt = (isoDate, opts) => utc(isoDate).toLocaleString(undefined, { timeZone: "UTC", ...opts });
+const periodTitle = (level, start, end) => {
+  if (level === "year") return start.slice(0, 4);
+  if (level === "month") return fmt(start, { month: "long", year: "numeric" });
+  const last = addDays(end, -1);
+  const sameMonth = start.slice(0, 7) === last.slice(0, 7), sameYear = start.slice(0, 4) === last.slice(0, 4);
+  const a = fmt(start, { month: "short", day: "numeric", ...(sameYear ? {} : { year: "numeric" }) });
+  const b = sameMonth ? fmt(last, { day: "numeric" }) : fmt(last, { month: "short", day: "numeric" });
+  return `${a}\u2013${b}, ${last.slice(0, 4)}`;
+};
+// Axis slot keys: day "YYYY-MM-DD", hour "YYYY-MM-DDTHH", month "YYYY-MM".
+const slotName = (res, key) => {
+  if (res === "month") return fmt(key + "-01", { month: "long", year: "numeric" });
+  const day = fmt(key, { weekday: "short", month: "short", day: "numeric" });
+  return res === "hour" ? `${day} ${key.slice(11)}:00` : day;
+};
+// Label under a bar, or null to skip it (168 hourly bars: day boundaries and every 6th hour).
+const axisLabel = (res, key) => {
+  if (res === "month") return fmt(key + "-01", { month: "short" });
+  if (res === "day") return key.slice(5);
+  const hh = +key.slice(11);
+  if (hh === 0) return fmt(key, { weekday: "short" }) + " " + key.slice(5, 10);
+  return hh % 6 === 0 ? pad(hh) + ":00" : null;
+};
 const n1 = (v) => v.toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
 const n2 = (v) => v.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
@@ -47,6 +125,9 @@ const CSS = `
 .cu-chart svg{display:block;width:100%}
 .cu-axis{fill:var(--muted);font-size:12px}
 .cu-grid{stroke:var(--border);stroke-width:1}
+.cu-hit{outline:none}
+.cu-hit.go{cursor:pointer}
+.cu-hit.go:focus-visible{stroke:var(--accent);stroke-width:2}
 .cu-tip{position:absolute;top:8px;pointer-events:none;z-index:2;background:var(--bg-elevated,var(--card));color:var(--text);
  border:1px solid var(--border-strong,var(--border));border-radius:8px;padding:8px 10px;font-size:13px;white-space:nowrap}
 .cu-tip b{color:var(--text-strong)}
@@ -66,11 +147,15 @@ const CSS = `
 .cu-bar-top{position:sticky;top:0;z-index:20;display:flex;align-items:center;justify-content:space-between;gap:12px;
  margin:-16px -24px 0;padding:12px 24px;background:var(--bg);border-bottom:1px solid var(--border);box-shadow:0 2px 6px rgba(0,0,0,.12)}
 .cu-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:1.5rem;font-weight:700;letter-spacing:-.01em;color:var(--text-strong)}
-.cu-nav{display:flex;align-items:center;gap:8px;flex:none;margin-left:auto}
+.cu-nav{display:flex;align-items:center;gap:12px;flex:none;margin-left:auto}
+.cu-seg{display:inline-flex;gap:4px}
+.cu-arrows{display:inline-flex;gap:8px}
 .cu-intro{display:flex;align-items:center;justify-content:space-between;gap:12px;color:var(--muted);font-size:14px}
 .cu-intro span{min-width:0}
 .cu-intro button{flex:none}
 .cu-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}
+.cu-more{display:flex;align-items:center;gap:12px;margin-top:12px;color:var(--muted);font-size:13px}
+@media (max-width:640px){.cu-bar-top{flex-wrap:wrap}.cu-title{flex:1 1 100%;font-size:1.2rem}.cu-nav{margin-left:0;width:100%;justify-content:space-between}}
 `;
 
 function Legend({ items, off, onToggle, column }) {
@@ -83,7 +168,7 @@ function Legend({ items, off, onToggle, column }) {
     }, h("span", { className: "cu-sw", style: { background: colorOf(it.slot) } }), h("span", { className: "t" }, it.name))));
 }
 
-function Pie({ chart, off, onToggle }) {
+function Pie({ chart, off, onToggle, level }) {
   const cats = chart.categories;
   const shown = cats.filter((c) => !off.has(c.name) && c.total > 0);
   const sum = shown.reduce((a, c) => a + c.total, 0);
@@ -100,8 +185,8 @@ function Pie({ chart, off, onToggle }) {
       d: `M${C} ${C}L${p(a0)}A${R} ${R} 0 ${a1 - a0 > Math.PI ? 1 : 0} 1 ${p(a1)}Z` }, h("title", null, tip));
   });
   return h("div", { className: "cu-pie" },
-    h("div", { className: "cu-lab" }, "by " + chart.name),
-    h("svg", { viewBox: "0 0 260 260", width: 260, height: 260, role: "img", "aria-label": `Share of the month's credits by ${chart.name}` },
+    h("div", { className: "cu-lab" }, STR.by + chart.name),
+    h("svg", { viewBox: "0 0 260 260", width: 260, height: 260, role: "img", "aria-label": STR.pieAria[level] + chart.name },
       slices.length ? slices : h("circle", { cx: C, cy: C, r: R, fill: "none", stroke: "var(--border)" })),
     h(Legend, { items: cats, off, onToggle, column: true }));
 }
@@ -128,22 +213,23 @@ function useWidth(ref) {
   return w;
 }
 
-// Stacked daily bars (left axis) plus the running cumulative line (right axis) on a
-// continuous calendar axis: a day with no spend is an empty column, not a missing one.
-function BarChart({ labels, cats, cumulative, off }) {
+// Stacked bars (left axis) plus the running cumulative line (right axis) on a continuous axis
+// (a slot with no spend is an empty column, not a missing one). `keys` are the slot keys,
+// `res` the resolution (hour | day | month). onBarClick(i) makes a bar a keyboard-reachable link.
+function BarChart({ keys, res, cats, cumulative, off, onBarClick, canClick }) {
   const ref = useRef(null);
   const W = useWidth(ref);
   const [hover, setHover] = useState(null);
-  const H = 360, m = { t: 10, r: 60, b: 48, l: 56 };
+  const H = 360, m = { t: 10, r: 60, b: 56, l: 56 };
   const iw = W - m.l - m.r, ih = H - m.t - m.b;
   const vis = cats.filter((c) => !off.has(c.name));
-  const n = labels.length;
-  const daily = labels.map((_, i) => vis.reduce((a, c) => a + (c.values[i] || 0), 0));
-  const yMax = niceMax(Math.max(0, ...daily));
+  const n = keys.length;
+  const totals = keys.map((_, i) => vis.reduce((a, c) => a + (c.values[i] || 0), 0));
+  const yMax = niceMax(Math.max(0, ...totals));
   const y1Max = niceMax(Math.max(0, ...cumulative.filter((v) => v != null)));
   const y = (v) => m.t + ih - (v / yMax) * ih;
   const y1 = (v) => m.t + ih - (v / y1Max) * ih;
-  const step = iw / n, bw = Math.max(1, step * 0.8);
+  const step = iw / n, bw = Math.max(1, step * (res === "hour" ? 0.7 : 0.8));
   const x = (i) => m.l + i * step;
   const ticks = [0, 0.25, 0.5, 0.75, 1];
   const bars = [];
@@ -158,52 +244,57 @@ function BarChart({ labels, cats, cumulative, off }) {
   }
   const line = cumulative.map((v, i) => (v == null ? null : `${x(i) + step / 2},${y1(v)}`)).filter(Boolean).join(" ");
   const tipLeft = hover == null ? 0 : Math.min(W - 230, Math.max(0, x(hover) + step + 8));
+  const dayLines = res === "hour" ? keys.map((k, i) => (k.endsWith("T00") && i > 0 ? i : null)).filter((i) => i != null) : [];
   return h("div", { className: "cu-chart", ref },
     h("svg", { viewBox: `0 0 ${W} ${H}`, height: H, role: "img", onMouseLeave: () => setHover(null) },
       ticks.map((t) => h("g", { key: t },
         h("line", { className: "cu-grid", x1: m.l, x2: m.l + iw, y1: y(yMax * t), y2: y(yMax * t) }),
         h("text", { className: "cu-axis", x: m.l - 6, y: y(yMax * t) + 4, textAnchor: "end" }, tickLabel(yMax * t)),
         h("text", { className: "cu-axis", x: m.l + iw + 6, y: y1(y1Max * t) + 4, style: { fill: "var(--text-strong)" } }, tickLabel(y1Max * t)))),
+      dayLines.map((i) => h("line", { key: "dl" + i, className: "cu-grid", x1: x(i), x2: x(i), y1: m.t, y2: m.t + ih, strokeDasharray: "2 3" })),
       bars,
       h("polyline", { points: line, fill: "none", stroke: "var(--text-strong)", strokeWidth: 2.5, strokeLinejoin: "round" }),
-      labels.map((l, i) => h("text", { key: l, className: "cu-axis", textAnchor: "end",
-        transform: `translate(${x(i) + step / 2 + 4},${m.t + ih + 8}) rotate(-90)`, dominantBaseline: "middle", style: { fontSize: 11 } }, l)),
-      h("text", { className: "cu-axis", transform: `translate(12,${m.t + ih / 2}) rotate(-90)`, textAnchor: "middle" }, "credits/day"),
-      h("text", { className: "cu-axis", transform: `translate(${W - 8},${m.t + ih / 2}) rotate(90)`, textAnchor: "middle", style: { fill: "var(--text-strong)" } }, "cumulative"),
-      labels.map((l, i) => h("rect", { key: "hit" + l, x: x(i), y: m.t, width: step, height: ih, fill: "transparent", onMouseEnter: () => setHover(i) })),
+      keys.map((k, i) => {
+        const l = axisLabel(res, k);
+        return l == null ? null : h("text", { key: k, className: "cu-axis", textAnchor: "end",
+          transform: `translate(${x(i) + step / 2 + 4},${m.t + ih + 8}) rotate(-90)`, dominantBaseline: "middle", style: { fontSize: 11 } }, l);
+      }),
+      h("text", { className: "cu-axis", transform: `translate(12,${m.t + ih / 2}) rotate(-90)`, textAnchor: "middle" }, STR.yAxis[res]),
+      h("text", { className: "cu-axis", transform: `translate(${W - 8},${m.t + ih / 2}) rotate(90)`, textAnchor: "middle", style: { fill: "var(--text-strong)" } }, STR.cumulative),
+      keys.map((k, i) => {
+        const go = onBarClick && (!canClick || canClick(i));
+        return h("rect", { key: "hit" + k, x: x(i), y: m.t, width: step, height: ih, fill: "transparent",
+          className: "cu-hit" + (go ? " go" : ""), onMouseEnter: () => setHover(i),
+          ...(go ? { tabIndex: 0, role: "link", "aria-label": STR.openPrefix + slotName(res, k),
+            onClick: () => onBarClick(i), onFocus: () => setHover(i),
+            onKeyDown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onBarClick(i); } } } : {}) });
+      }),
       hover != null && h("rect", { x: x(hover), y: m.t, width: step, height: ih, fill: "var(--text)", opacity: 0.08, pointerEvents: "none" })),
     hover != null && h("div", { className: "cu-tip", style: { left: tipLeft } },
-      h("b", null, labels[hover]),
+      h("b", null, slotName(res, keys[hover])),
       vis.filter((c) => (c.values[hover] || 0) > 0).map((c) => h("div", { key: c.name, style: { display: "flex", gap: 8, alignItems: "center" } },
         h("span", { className: "cu-sw", style: { background: colorOf(c.slot), width: 10, height: 10 } }), c.name + ": " + n2(c.values[hover]))),
-      h("div", null, "day total: " + n2(daily[hover])),
-      cumulative[hover] != null && h("div", null, "cumulative: " + n2(cumulative[hover]))));
+      h("div", null, STR.slotTotal[res] + n2(totals[hover])),
+      cumulative[hover] != null && h("div", null, STR.cumulativeTip + n2(cumulative[hover]))));
 }
 
-const SECTIONS = {
-  agent: ["By agent", "who spent it", "credits per day, stacked by agent"],
-  surface: ["By surface", "where it ran", "credits per day, stacked by surface"],
-  model: ["By model", "", "credits per day, stacked by model (blank/auto = server-side dynamic selection)"],
-  user: ["By user", "who asked for it", "credits per day, stacked by initiating user (scheduled = cron, system = background housekeeping, unknown = no durable signal; children inherit their creator's user)"],
-};
-
-function SessionTable({ rows, agentItems }) {
-  const how = { fork: "forked from", worker: "dispatched by", workflow: "workflow run launched by" };
+function SessionTable({ rows, agentItems, level }) {
+  const how = { fork: STR.forked, worker: STR.dispatched, workflow: STR.workflowRun };
   return h(Fragment, null,
     h(Legend, { items: agentItems }),
     h("div", { style: { overflowX: "auto", marginTop: 8 } },
       h("table", { className: "cu-tbl" },
         h("thead", null, h("tr", null,
-          h("th", null, "Session"), h("th", null, "Active"), h("th", { className: "num" }, "Credits"),
-          h("th", { className: "num" }, "% mo."), h("th", { className: "bar" }, "Spend by agent"))),
+          h("th", null, STR.th.session), h("th", null, STR.th.active), h("th", { className: "num" }, STR.th.credits),
+          h("th", { className: "num" }, STR.pct[level]), h("th", { className: "bar" }, STR.th.bar))),
         h("tbody", null, rows.map((r) => {
           const pad = { paddingLeft: r.depth * 14 };
           let name;
-          if (r.emoji) name = h("span", { style: { fontWeight: 700 } }, h("span", { className: "cond", title: "conductor" }, r.emoji), r.label);
+          if (r.emoji) name = h("span", { style: { fontWeight: 700 } }, h("span", { className: "cond", title: STR.conductor }, r.emoji), r.label);
           else if (r.component) name = h("span", { style: { ...pad, display: "inline-block" } },
-            h("span", { className: "cu-sw", style: { width: 10, height: 10, marginRight: 6, background: colorOf(r.slot) }, title: "bar colour in the effort row" }), r.label);
+            h("span", { className: "cu-sw", style: { width: 10, height: 10, marginRight: 6, background: colorOf(r.slot) }, title: STR.barColour }), r.label);
           else if (r.depth) name = h("span", { style: { ...pad, display: "inline-block" } },
-            h("span", { className: "mark", title: (how[r.link] || "nested under") + " the session above" }, "\u21b3"), r.label);
+            h("span", { className: "mark", title: (how[r.link] || STR.nested) + STR.sessionAbove }, "\u21b3"), r.label);
           else if (!r.titled) name = h("span", { className: "nonsess" }, r.label);
           else name = r.label;
           return h("tr", { key: r.key, className: r.component ? "comp" : "" },
@@ -218,23 +309,30 @@ function SessionTable({ rows, agentItems }) {
         })))));
 }
 
+const query = (req, extra) => `${BASE}/data?range=${req.level}` + (req.start ? `&start=${req.start}` : "") + (extra || "");
+
 export default function CreditUsage() {
   const api = useAppApi();
-  const [month, setMonth] = useState(curYM());
+  // req.start null = the current period of that level (the server knows today in Pacific time).
+  const [req, setReq] = useState({ level: "month", start: null });
   const [state, setState] = useState({ loading: true });
+  const [more, setMore] = useState({ rows: [], next: undefined, busy: false, error: null });
   const [off, setOff] = useState({});
-  const latest = curYM();
 
   useEffect(() => {
     let live = true;
     setState((s) => ({ ...s, loading: true, error: null }));
-    api.get(`${BASE}/data?month=${month}`)
-      .then((data) => live && setState({ data }))
+    api.get(query(req))
+      .then((data) => { if (live) { setState({ data }); setMore({ rows: [], next: undefined, busy: false, error: null }); } })
       .catch((e) => live && setState({ error: String((e && e.body) || (e && e.message) || e) }));
     return () => { live = false; };
-  }, [month]);
+  }, [req.level, req.start]);
 
   const d = state.data;
+  const level = d ? d.range : req.level;
+  const res = d ? d.resolution : "day";
+  const curId = d ? pid(level, d.start) : req.start;
+  const isLatest = d ? curId === d.latest : req.start == null;
   const toggle = (chart) => (name) => setOff((o) => {
     const s = new Set(o[chart] || []);
     s.has(name) ? s.delete(name) : s.add(name);
@@ -243,9 +341,10 @@ export default function CreditUsage() {
   const none = useMemo(() => new Set(), []);
   const stats = useMemo(() => {
     if (!d) return null;
-    const daily = d.charts.find((c) => c.name === "agent").categories.reduce((a, c) => a.map((v, i) => v + (c.values[i] || 0)), d.labels.map(() => 0));
-    const peak = Math.max(0, ...daily);
-    return { avg: d.active ? d.total / d.active : 0, peak, peakDay: peak > 0 ? d.labels[daily.indexOf(peak)] : "" };
+    const agent = d.charts.find((c) => c.name === "agent");
+    const slots = agent.categories.reduce((a, c) => a.map((v, i) => v + (c.values[i] || 0)), d.keys.map(() => 0));
+    const peak = Math.max(0, ...slots);
+    return { avg: d.active ? d.total / d.active : 0, peak, peakAt: peak > 0 ? slotName(d.resolution, d.keys[slots.indexOf(peak)]) : "" };
   }, [d]);
   const agentChart = d && d.charts.find((c) => c.name === "agent");
   const agentItems = d ? (d.agent_order || []).map((name) => {
@@ -253,40 +352,84 @@ export default function CreditUsage() {
     return { name, slot: c ? c.slot : -1 };
   }) : [];
 
+  const go = (level2, start) => setReq({ level: level2, start });
+  // Switching level keeps your place: the viewed period's first day (never before the first ledger day).
+  const switchLevel = (lv) => {
+    if (lv === level) return;
+    if (!d || isLatest) return go(lv, null);
+    const anchor = d.first_day && d.start < d.first_day ? d.first_day : d.start;
+    go(lv, pid(lv, anchor));
+  };
+  const step = (dir) => go(level, shiftId(level, curId, dir));
+  const atFirst = !d || curId <= d.earliest;
+
+  // Click-through: a year's month bar opens that month; a month's day bar opens the week holding it.
+  const clickThrough = !d ? null : level === "year" ? (i) => go("month", d.keys[i])
+    : level === "month" ? (i) => {
+      const wk = mondayOf(d.keys[i]);
+      const lo = pid("week", d.first_day || d.keys[i]);
+      go("week", wk < lo ? lo : wk);
+    } : null;
+  const first = d && d.first_day;
+  const canClick = !d ? null : level === "year"
+    ? (i) => d.keys[i] <= d.today.slice(0, 7) && (!first || d.keys[i] >= first.slice(0, 7))
+    : (i) => d.keys[i] <= d.today && (!first || d.keys[i] >= first);
+
+  const rows = d ? [...d.sessions, ...more.rows.filter((r) => !d.sessions.some((x) => x.key === r.key))] : [];
+  const next = more.next !== undefined ? more.next : d ? d.sessions_next : null;
+  const loadMore = () => {
+    setMore((m) => ({ ...m, busy: true, error: null }));
+    api.get(query(req, `&sessions_offset=${next}`))
+      .then((p) => setMore((m) => ({ rows: [...m.rows, ...p.sessions], next: p.sessions_next, busy: false, error: null })))
+      .catch((e) => setMore((m) => ({ ...m, busy: false, error: String((e && e.body) || (e && e.message) || e) })));
+  };
+
+  const title = STR.app + " \u2014 " + (d ? periodTitle(level, d.start, d.end) : "");
   const nav = h("div", { className: "cu-nav" },
-    h(Btn, { title: "Previous month", "aria-label": "Previous month", disabled: month <= EARLIEST, onClick: () => setMonth(shift(month, -1)) }, "\u2190"),
-    h(Btn, { title: "Next month", "aria-label": "Next month", disabled: month >= latest, onClick: () => setMonth(shift(month, 1)) }, "\u2192"));
+    h("div", { className: "cu-seg", role: "group", "aria-label": STR.levelPicker },
+      LEVELS.map((lv) => h(Btn, { key: lv, primary: lv === level, "aria-pressed": lv === level, onClick: () => switchLevel(lv) }, STR.levels[lv]))),
+    h("div", { className: "cu-arrows" },
+      h(Btn, { title: STR.prev[level], "aria-label": STR.prev[level], disabled: atFirst, onClick: () => step(-1) }, "\u2190"),
+      h(Btn, { title: STR.next[level], "aria-label": STR.next[level], disabled: isLatest, onClick: () => step(1) }, "\u2192")));
 
   return h("div", { className: "cu-wrap" },
     h("style", null, CSS),
     h("div", { className: "cu-bar-top", "data-testid": "cu-bar" },
-      h("div", { className: "cu-title" }, "Credit Spend Reporting \u2014 " + monthLabel(month)), nav),
+      h("div", { className: "cu-title" }, title), nav),
     h("div", { className: "cu-intro" },
-      h("span", null, "Credit spend recorded by this gateway only; excludes IDE, CLI and web use."),
-      h(Btn, { disabled: month === latest, onClick: () => setMonth(latest) }, "This month")),
-    state.error && h(Card, null, h("div", { style: { color: "var(--danger)" } }, "Could not load the report: " + state.error)),
+      h("span", null, STR.intro),
+      h(Btn, { disabled: isLatest, onClick: () => go(level, null) }, STR.thisPeriod[level])),
+    state.error && h(Card, null, h("div", { style: { color: "var(--danger)" } }, STR.loadError + state.error)),
     !d && !state.error && h(Card, null, h(ContentSkeleton, { rows: 6 })),
     d && h("div", { style: { display: "flex", flexDirection: "column", gap: 16, opacity: state.loading ? 0.6 : 1 } },
       h("div", { className: "cu-stats" },
-        h(StatCard, { label: "Credits this month", value: n2(d.total), accent: true }),
-        h(StatCard, { label: "Active days", value: `${d.active} of ${d.ndays}` }),
-        h(StatCard, { label: "Average per active day", value: n1(stats.avg) }),
-        h(StatCard, { label: "Busiest day", value: stats.peak ? `${n1(stats.peak)} (${stats.peakDay})` : "none" })),
+        h(StatCard, { label: STR.creditsThis[level], value: n2(d.total), accent: true }),
+        h(StatCard, { label: STR.activeDays, value: `${d.active} of ${d.ndays}` }),
+        h(StatCard, { label: STR.avgPerActive, value: n1(stats.avg) }),
+        h(StatCard, { label: STR.busiest[level], value: stats.peak ? `${n1(stats.peak)} (${stats.peakAt})` : STR.none })),
       h(Card, null,
-        h(CardTitle, null, "Month at a glance"),
-        h("div", { className: "cu-lab" }, "share of the month's credits; slice colours match the bar charts below"),
+        h(CardTitle, null, STR.glance[level]),
+        h("div", { className: "cu-lab" }, STR.glanceSub[level] + STR.glanceTail),
         h("div", { className: "cu-pies" }, d.charts.map((c) =>
-          h(Pie, { key: c.name, chart: c, off: off[c.name] || none, onToggle: toggle(c.name) })))),
+          h(Pie, { key: c.name, chart: c, level, off: off[c.name] || none, onToggle: toggle(c.name) })))),
       d.charts.map((c) => {
-        const [title, sub, blurb] = SECTIONS[c.name] || [c.name, "", ""];
+        const [ttl, sub, what] = STR.sections[c.name] || [c.name, "", c.name];
         return h(Card, { key: c.name },
-          h(CardTitle, null, sub ? `${title} \u2014 ${sub}` : title),
-          h("div", { className: "cu-lab" }, blurb + "; line = running cumulative total (right axis)"),
+          h(CardTitle, null, sub ? `${ttl} \u2014 ${sub}` : ttl),
+          h("div", { className: "cu-lab" }, STR.perSlot[res] + STR.stackedBy + what + STR.cumulativeNote),
           h(Legend, { items: c.categories, off: off[c.name] || none, onToggle: toggle(c.name) }),
-          h(BarChart, { labels: d.labels, cats: c.categories, cumulative: d.cumulative, off: off[c.name] || none }));
+          h(BarChart, { keys: d.keys, res, cats: c.categories, cumulative: d.cumulative, off: off[c.name] || none,
+            onBarClick: clickThrough, canClick }));
       }),
       h(Card, null,
-        h(CardTitle, null, "By session \u2014 which conversation"),
-        h("div", { className: "cu-lab" }, "one row per conversation; subagents are chained into the session that spawned them. The bar splits each session's spend by agent (same colours as the by-agent chart)."),
-        h(SessionTable, { rows: d.sessions, agentItems }))));
+        h(CardTitle, null, STR.sessTitle[level]),
+        h("div", { className: "cu-lab" }, STR.sessBlurb + (level === "year" ? STR.sessBlurbYear : "")),
+        h(SessionTable, { rows, agentItems, level }),
+        (d.sessions_total > PAGE_MIN(d) || next != null) && h("div", { className: "cu-more" },
+          h("span", null, STR.showing + rows.length + STR.of + d.sessions_total),
+          next != null && h(Btn, { disabled: more.busy, onClick: loadMore }, more.busy ? STR.loadingMore : STR.loadMore),
+          more.error && h("span", { style: { color: "var(--danger)" } }, STR.loadFail + more.error)))));
 }
+
+// "showing N of M" appears once the table is longer than one page.
+function PAGE_MIN(d) { return d.sessions_limit || 100; }

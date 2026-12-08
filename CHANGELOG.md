@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.0
+
+- Week | Month | Year levels. Week: Monday to Sunday (Pacific dates) with 168 hourly bars and day-boundary labels. Year: calendar year with monthly bars and a flat top-sessions roll-up. Click a year-chart month bar to open the month, or a month-chart day bar to open its week.
+- Navigation is limited to what the ledger covers: the earliest period is the one holding the first ledger day file, the latest is the current one, and the backend answers 400 outside it. This replaces the fixed February 2026 lower bound.
+- New API: `GET /api/data?range=week|month|year&start=<id>&sessions_offset=N&sessions_limit=N`. The `?month=` parameter is removed. Session tables page at 100 rows with a "Load more" button; pages break between top-level rows.
+- The cache now stores a full-fidelity aggregate per closed week or month (all agents, models, surfaces, users, session rows with per-day and per-hour values). The top-8 agent fold, colour slots, pies and the session cut happen when a response is built, which fixes cached months keeping a stale agent set. A year is merged from its months and equals a one-pass computation (a session active in two months is one row).
+- The subagent-to-parent map is persisted in the app data dir and updated incrementally; a found parent is final. Computing the current period no longer rescans every session transcript.
+- The top-agent ranking reads per-file totals from the cache.
+- Stat cards, pies and captions adapt their wording to the level; user-visible strings are gathered in a `STR` table in the UI bundle.
+- Added `tests/test_ranges.py`.
+
 ## 0.3.2
 
 - Version bump so an installed copy updates: the 0.3.1 coin icons and rename were never applied to the live install, which kept the 0.3.0 placeholder square. No icon path changes: `iconPath`, `iconPathDark` and `ui.pages[0].iconUrl` stay as in 0.3.1.

@@ -52,6 +52,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 from collections import defaultdict
 
 LEDGER_DIR = os.path.expanduser("~/.kiro/crew/usage/tokens/")
@@ -92,31 +93,93 @@ PALETTE = [
 OTHER_COLOR = "#586e75"  # base01 grey -- always the "other" bucket
 
 
+# Optional per-file cache of agent totals (the app points it into its data dir). Closed day
+# files are summed once; only files whose (mtime, size) changed are re-read.
+AGENT_TOTALS_CACHE = os.environ.get("CREDIT_USAGE_AGENT_TOTALS_CACHE") or None
+
+
+def _atomic_json_write(path, obj):
+    """Write JSON to `path` through a temp file in the same dir (atomic replace). Best effort."""
+    tmp = None
+    try:
+        d = os.path.dirname(path)
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=d, prefix=".tmp-", suffix=".json")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(obj, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+        tmp = None
+    except OSError:
+        pass
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def _json_read(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            d = json.load(fh)
+        return d if isinstance(d, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _file_agent_totals(path):
+    totals = defaultdict(float)
+    try:
+        fh = open(path, errors="ignore")
+    except OSError:
+        return {}
+    with fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            agent = (rec.get("agent") or "").strip()
+            if agent:
+                totals[agent] += float(rec.get("credits") or 0)
+    return dict(totals)
+
+
 def discover_top_agents(top_n=DEFAULT_TOP_N):
     """Return the top-N agent names by total credits across the whole ledger.
 
     Records with no agent field are ignored for selection (they fold into
     "other" at aggregation time). Returns a list of agent names, highest spend
-    first, length <= top_n.
+    first, length <= top_n. Files are read in name order so ties break the same
+    way on every run. With AGENT_TOTALS_CACHE set, unchanged files come from the cache.
     """
+    cache = (_json_read(AGENT_TOTALS_CACHE) or {}) if AGENT_TOTALS_CACHE else {}
+    files = cache.get("files") if isinstance(cache.get("files"), dict) else {}
+    fresh, changed = {}, False
     totals = defaultdict(float)
-    for path in glob.glob(os.path.join(LEDGER_DIR, "*.jsonl")):
+    for path in sorted(glob.glob(os.path.join(LEDGER_DIR, "*.jsonl"))):
+        name = os.path.basename(path)
         try:
-            fh = open(path, errors="ignore")
+            st = os.stat(path)
         except OSError:
             continue
-        with fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                agent = (rec.get("agent") or "").strip()
-                if agent:
-                    totals[agent] += float(rec.get("credits") or 0)
+        sig = [st.st_mtime_ns, st.st_size]
+        ent = files.get(name)
+        if ent and ent.get("sig") == sig:
+            per = ent["agents"]
+        else:
+            per, changed = _file_agent_totals(path), True
+        fresh[name] = {"sig": sig, "agents": per}
+        for a, c in per.items():
+            totals[a] += c
+    if AGENT_TOTALS_CACHE and (changed or set(fresh) != set(files)):
+        _atomic_json_write(AGENT_TOTALS_CACHE, {"version": 1, "files": fresh})
     ranked = sorted(totals, key=lambda a: -totals[a])
     return ranked[:top_n]
 
@@ -276,6 +339,53 @@ SUBAGENTS_DIR = os.path.expanduser("~/.kiro/crew/subagents/")
 SUB_SOURCE = {}   # subagent id8 -> "state" | "transcript" (how its parent was found)
 _SUBAGENT_REF = re.compile(r"subagent[s]?[:/]([0-9a-f]{8,16})")
 
+# Persistent, incremental subagent -> parent map. The app points SUBMAP_CACHE at a file in its
+# data dir; standalone runs leave it None and scan everything (the original behaviour).
+# What is kept, keyed so only new or changed files are read again:
+#   transcripts  slot -> [mtime_ns, size, [subagent ids referenced]]   (dashboard_<slot>.jsonl)
+#   ledger       day file -> [mtime_ns, size, {"slots": {chat slot: [first ts, last ts]},
+#                                              "subs": {subagent id: first ts}}]
+#   resolved     id -> {"parent": slot, "src": "state" | "transcript"}   FINAL, never recomputed
+#   unresolved   id -> [referencing slots]   re-evaluated only when that list changes (a transcript
+#                started to reference the id), when a state file names it, or every
+#                SUBMAP_RETRY_RUNS calls in one process (a bounded retry).
+SUBMAP_CACHE = os.environ.get("CREDIT_USAGE_SUBMAP_CACHE") or None
+SUBMAP_RETRY_RUNS = 20
+SUBMAP_VERSION = 1
+SUBMAP_LEDGER_SUBS = {}   # day file name -> sorted subagent ids in it (filled by each build; used by the app's fingerprint)
+_SUBMAP_RUNS = {"n": 0}
+
+
+def _fresh_submap():
+    return {"version": SUBMAP_VERSION, "transcripts": {}, "ledger": {}, "resolved": {}, "unresolved": {}}
+
+
+def _scan_ledger_file(path):
+    slots, subs = {}, {}
+    try:
+        fh = open(path)
+    except OSError:
+        return {"slots": slots, "subs": subs}
+    with fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            slot = rec.get("slot") or ""
+            ts = rec.get("ts") or ""
+            if slot.startswith("chat-"):
+                lo, hi = slots.get(slot, (ts, ts))
+                slots[slot] = [min(lo, ts), max(hi, ts)]
+            elif slot.startswith("subagent:"):
+                sid = slot.split(":", 1)[1][:8]
+                prev = subs.get(sid)
+                subs[sid] = ts if prev is None else min(prev, ts)
+    return {"slots": slots, "subs": subs}
+
 
 def build_subagent_parent_map():
     """Map a subagent id (8-hex prefix) -> the chat slot that spawned it.
@@ -286,73 +396,72 @@ def build_subagent_parent_map():
     "subagent:<id>" or a "subagents/<id>/result.txt" path). When more than one
     session references an id, we pick the session whose own ledger activity
     window brackets the subagent's first ledger timestamp. Returns {id8: slot}.
+
+    The scan is incremental (see SUBMAP_CACHE above). A parent that was found is final.
+    The subagent's own state file, when present the first time the id is resolved, beats the
+    transcript heuristic, as before.
     """
-    # Candidate parent slots per subagent id, from transcript references.
-    cands = defaultdict(set)
+    st = _json_read(SUBMAP_CACHE) if SUBMAP_CACHE else None
+    if not st or st.get("version") != SUBMAP_VERSION:
+        st = _fresh_submap()
+    dirty = False
+    _SUBMAP_RUNS["n"] += 1
+
+    # 1. transcripts: re-read only new or changed files.
+    tr, seen = st["transcripts"], set()
     if os.path.isdir(SESSIONS_DIR):
         for path in glob.glob(os.path.join(SESSIONS_DIR, "dashboard_*.jsonl")):
             slot = os.path.basename(path)[:-6][len("dashboard_"):]
             try:
+                s = os.stat(path)
+            except OSError:
+                continue
+            seen.add(slot)
+            sig = [s.st_mtime_ns, s.st_size]
+            ent = tr.get(slot)
+            if ent and ent[:2] == sig:
+                continue
+            try:
                 text = open(path, errors="ignore").read()
             except OSError:
                 continue
-            for m in set(_SUBAGENT_REF.findall(text)):
-                cands[m[:8]].add(slot)
+            tr[slot] = sig + [sorted({m[:8] for m in set(_SUBAGENT_REF.findall(text))})]
+            dirty = True
+    for slot in [k for k in tr if k not in seen]:
+        del tr[slot]
+        dirty = True
 
-    # Ledger activity windows: per chat slot, and first ts per subagent id.
-    slot_window = {}
-    sub_first = {}
+    # 2. ledger day files: re-scan only new or changed ones.
+    led, lseen = st["ledger"], set()
     for path in glob.glob(os.path.join(LEDGER_DIR, "*.jsonl")):
+        name = os.path.basename(path)
         try:
-            fh = open(path)
+            s = os.stat(path)
         except OSError:
             continue
-        with fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                slot = rec.get("slot") or ""
-                ts = rec.get("ts") or ""
-                if slot.startswith("chat-"):
-                    lo, hi = slot_window.get(slot, (ts, ts))
-                    slot_window[slot] = (min(lo, ts), max(hi, ts))
-                elif slot.startswith("subagent:"):
-                    sid = slot.split(":", 1)[1][:8]
-                    prev = sub_first.get(sid)
-                    sub_first[sid] = ts if prev is None else min(prev, ts)
-
-    resolved = {}
-    for sid, slots in cands.items():
-        if sid not in sub_first:
+        lseen.add(name)
+        sig = [s.st_mtime_ns, s.st_size]
+        ent = led.get(name)
+        if ent and ent[:2] == sig:
             continue
-        if len(slots) == 1:
-            resolved[sid] = next(iter(slots))
-            continue
-        first = sub_first[sid]
-        # Prefer a candidate whose window brackets the subagent's first spend;
-        # otherwise the candidate with the closest window.
-        bracketing = [s for s in slots if s in slot_window and slot_window[s][0] <= first <= slot_window[s][1]]
-        pool = bracketing or [s for s in slots if s in slot_window] or list(slots)
+        led[name] = sig + [_scan_ledger_file(path)]
+        dirty = True
+    for name in [k for k in led if k not in lseen]:
+        del led[name]
+        dirty = True
+    slot_window, sub_first = {}, {}
+    SUBMAP_LEDGER_SUBS.clear()
+    for name, ent in led.items():
+        SUBMAP_LEDGER_SUBS[name] = sorted(ent[2]["subs"])
+        for slot, (lo, hi) in ent[2]["slots"].items():
+            a, b = slot_window.get(slot, (lo, hi))
+            slot_window[slot] = (min(a, lo), max(b, hi))
+        for sid, ts in ent[2]["subs"].items():
+            prev = sub_first.get(sid)
+            sub_first[sid] = ts if prev is None else min(prev, ts)
 
-        def _dist(s):
-            if s not in slot_window:
-                return float("inf")
-            lo, hi = slot_window[s]
-            if lo <= first <= hi:
-                return 0
-            return min(abs(_ts_sec(first) - _ts_sec(lo)), abs(_ts_sec(first) - _ts_sec(hi)))
-
-        resolved[sid] = min(pool, key=_dist)
-    SUB_SOURCE.clear()
-    SUB_SOURCE.update({sid: "transcript" for sid in resolved})
-    # The subagent's own state/tombstone records its spawning session directly;
-    # that beats the transcript heuristic (but only survives while the
-    # ~/.kiro/crew/subagents/<id>/ directory does).
+    # 3. the subagent's own state record names its spawning session directly.
+    state_parent = {}
     for path in glob.glob(os.path.join(SUBAGENTS_DIR, "*", "*.json")):
         try:
             with open(path) as fh:
@@ -363,9 +472,60 @@ def build_subagent_parent_map():
         ps = ps.split(":", 1)[1] if ps.startswith("dashboard:") else ps
         sid = (d.get("id") or "")[:8]
         if sid and ps:
-            resolved[sid] = ps
-            SUB_SOURCE[sid] = "state"
-    return resolved
+            state_parent[sid] = ps
+
+    # 4. resolve ids that are not final yet.
+    cands = defaultdict(set)
+    for slot, ent in tr.items():
+        for sid in ent[2]:
+            cands[sid].add(slot)
+    resolved, unresolved = st["resolved"], st["unresolved"]
+    retry_all = _SUBMAP_RUNS["n"] % SUBMAP_RETRY_RUNS == 1   # first call in this process, then every Nth
+    for sid, parent in state_parent.items():
+        if sid not in resolved:
+            resolved[sid] = {"parent": parent, "src": "state"}
+            unresolved.pop(sid, None)
+            dirty = True
+    for sid in sub_first:
+        if sid in resolved:
+            continue
+        slots = sorted(cands.get(sid, ()))
+        if not retry_all and unresolved.get(sid) == slots:
+            continue                      # nothing new could resolve it
+        if not slots:
+            if unresolved.get(sid) != slots:
+                unresolved[sid] = slots
+                dirty = True
+            continue
+        if len(slots) == 1:
+            parent = slots[0]
+        else:
+            first = sub_first[sid]
+            # Prefer a candidate whose window brackets the subagent's first spend;
+            # otherwise the candidate with the closest window.
+            bracketing = [s for s in slots if s in slot_window and slot_window[s][0] <= first <= slot_window[s][1]]
+            pool = bracketing or [s for s in slots if s in slot_window] or list(slots)
+
+            def _dist(s):
+                if s not in slot_window:
+                    return float("inf")
+                lo, hi = slot_window[s]
+                if lo <= first <= hi:
+                    return 0
+                return min(abs(_ts_sec(first) - _ts_sec(lo)), abs(_ts_sec(first) - _ts_sec(hi)))
+
+            parent = min(pool, key=_dist)
+        resolved[sid] = {"parent": parent, "src": "transcript"}
+        unresolved.pop(sid, None)
+        dirty = True
+    for sid in [k for k in unresolved if k in resolved]:
+        del unresolved[sid]
+        dirty = True
+    if dirty and SUBMAP_CACHE:
+        _atomic_json_write(SUBMAP_CACHE, st)
+    SUB_SOURCE.clear()
+    SUB_SOURCE.update({sid: e["src"] for sid, e in resolved.items()})
+    return {sid: e["parent"] for sid, e in resolved.items()}
 
 
 def _ts_sec(ts):
@@ -580,27 +740,131 @@ def build_user_resolver(sub_parent, wf_map):
     return user_of_slot
 
 
-def aggregate(year, month):
-    """Aggregate one month's ledger.
+PACIFIC = "America/Los_Angeles"
+LEVELS = ("week", "month", "year")
+_DAY_FILE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.jsonl$")
 
-    Returns (day_agent, day_surface, day_model, day_user, sessions, links, who)
-    where the first four are {date: {bucket: credits}} for the daily charts, `sessions`
-    is {row_key: {"label", "chat_slot", "total", "agents": {agent: credits},
-    "days": set(dates), "start_ts": str, "titled": bool}} for the per-session
-    table (subagents already chained to their parent session), `links` is
-    {child_slot: (kind, parent_slot)} for nesting (kind: fork | worker |
-    workflow), and `who` is {"user_credits", "user_rows", "user_of_slot"} for the
-    by-user chart and --stats.
-    """
-    day_agent = defaultdict(lambda: defaultdict(float))
-    day_surface = defaultdict(lambda: defaultdict(float))
-    day_model = defaultdict(lambda: defaultdict(float))
-    day_user = defaultdict(lambda: defaultdict(float))
+
+def today_pacific():
+    """Today's date on the Pacific wall clock (the same clock the ledger's `ts` is written in)."""
+    from zoneinfo import ZoneInfo
+    return datetime.datetime.now(ZoneInfo(PACIFIC)).date()
+
+
+# ---- periods: week (Monday-Sunday) | month | calendar year -------------------------------------
+def ledger_days():
+    """Sorted 'YYYY-MM-DD' of every day that has a ledger file."""
+    try:
+        names = os.listdir(LEDGER_DIR)
+    except OSError:
+        return []
+    return sorted(m.group(1) for m in map(_DAY_FILE.match, names) if m)
+
+
+def week_start(d):
+    """The Monday of d's week. Mon-Sun, like the dashboard's schedule grid (see the app report)."""
+    return d - datetime.timedelta(days=d.weekday())
+
+
+def period_start(level, d):
+    if level == "week":
+        return week_start(d)
+    if level == "month":
+        return d.replace(day=1)
+    return d.replace(month=1, day=1)
+
+
+def period_end(level, start):
+    """Exclusive end date of the period beginning at `start`."""
+    if level == "week":
+        return start + datetime.timedelta(days=7)
+    if level == "month":
+        return datetime.date(start.year + (start.month == 12), start.month % 12 + 1, 1)
+    return datetime.date(start.year + 1, 1, 1)
+
+
+def period_id(level, start):
+    return {"week": start.isoformat(), "month": start.isoformat()[:7], "year": f"{start.year:04d}"}[level]
+
+
+def period_bounds(level, today=None, days=None):
+    """(earliest, latest) period start dates: the period holding the first ledger day, and the current one."""
+    today = today or today_pacific()
+    days = ledger_days() if days is None else days
+    latest = period_start(level, today)
+    first = datetime.date.fromisoformat(days[0]) if days else today
+    return min(period_start(level, first), latest), latest
+
+
+def parse_period(level, arg, today=None, days=None):
+    """Validate a request's (range, start) -> period start date. ValueError (message for a 400)
+    when malformed, not a period start, or outside [earliest, latest]."""
+    today = today or today_pacific()
+    if level not in LEVELS:
+        raise ValueError("range must be week, month or year")
+    lo, hi = period_bounds(level, today, days)
+    if not arg:
+        return hi
+    arg = arg.strip()
+    try:
+        if level == "year":
+            if not re.fullmatch(r"\d{4}", arg):
+                raise ValueError
+            start = datetime.date(int(arg), 1, 1)
+        elif level == "month":
+            if not re.fullmatch(r"\d{4}-\d{2}(-01)?", arg):
+                raise ValueError
+            start = datetime.date(int(arg[:4]), int(arg[5:7]), 1)
+        else:
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", arg):
+                raise ValueError
+            start = datetime.date.fromisoformat(arg)
+            if start.weekday() != 0:
+                raise ValueError(f"week start must be a Monday, got {arg}")
+    except ValueError as e:
+        raise ValueError(str(e) or {"year": "start must be YYYY", "month": "start must be YYYY-MM or YYYY-MM-01",
+                                    "week": "start must be YYYY-MM-DD (a Monday)"}[level])
+    if not lo <= start <= hi:
+        raise ValueError(f"{level} start must be between {period_id(level, lo)} and {period_id(level, hi)}")
+    return start
+
+
+def slot_keys(level, start):
+    """(keys, labels) of the chart's x axis. month: one per day, week: one per local hour
+    (key 'YYYY-MM-DDTHH'), year: one per month."""
+    end = period_end(level, start)
+    days = [(start + datetime.timedelta(days=i)).isoformat() for i in range((end - start).days)]
+    if level == "month":
+        return days, [d[5:] for d in days]
+    if level == "week":
+        keys = [f"{d}T{h:02d}" for d in days for h in range(24)]
+        return keys, [f"{k[5:10]} {k[11:]}" for k in keys]
+    keys = [f"{start.year:04d}-{m:02d}" for m in range(1, 13)]
+    return keys, keys
+
+
+# ---- full-fidelity aggregate ---------------------------------------------------------------------
+# collect() returns everything the ledger says about [start, end) with NO data-losing step: raw
+# agent names (the top-N "other" fold happens when a view is built), every model/surface/user,
+# every session row with its raw per-day (and, for a week, per-hour) credits. It is plain JSON,
+# so the app can cache it on disk and build any view from it later.
+# DST: the hour bucket is the local wall-clock hour as written, ts[:13]. When clocks fall back the
+# repeated 01:00 hour has two offsets and lands in one bar; spring forward has no 02:00 bar.
+def collect(start, end, hourly=False):
+    start_s = start if isinstance(start, str) else start.isoformat()
+    end_s = end if isinstance(end, str) else end.isoformat()
+    day = {}
+    hour = {}
     user_rows = defaultdict(set)
-    sessions = defaultdict(lambda: {"label": "", "chat_slot": None, "total": 0.0,
-                                    "agents": defaultdict(float), "days": set(),
-                                    "start_ts": "", "titled": False})
-    prefix = f"{year:04d}-{month:02d}-"
+    sessions = {}
+    try:
+        names = sorted(n for n in os.listdir(LEDGER_DIR)
+                       if _DAY_FILE.match(n) and start_s <= n[:10] < end_s)
+    except OSError:
+        names = []
+    if not names:   # nothing to read: skip the (costly) session/title loading
+        return {"start": start_s, "end": end_s, "hourly": bool(hourly), "day": {}, "hour": {},
+                "user_labels": {}, "user_rows": {}, "sessions": {}, "links": {}}
 
     slot2title = load_session_titles()
     sub_parent = build_subagent_parent_map()
@@ -610,13 +874,20 @@ def aggregate(year, month):
     user_of_slot = build_user_resolver(sub_parent, wf_map)
     # One parent link per session; a creator link beats a fork link. A workflow
     # run row ("wf:<run>") hangs off the session that launched it.
-    links = {c: ("fork", p) for c, p in fork_of.items()}
-    links.update({c: ("worker", p) for c, p in worker_of.items()})
-    links.update({"wf:" + r: ("workflow", p) for r, (p, _n) in wf_map.items() if p})
+    links = {c: ["fork", p] for c, p in fork_of.items()}
+    links.update({c: ["worker", p] for c, p in worker_of.items()})
+    links.update({"wf:" + r: ["workflow", p] for r, (p, _n) in wf_map.items() if p})
 
-    files = sorted(glob.glob(os.path.join(LEDGER_DIR, f"{prefix}*.jsonl")))
-    for path in files:
-        with open(path) as fh:
+    def bump(store, key, ag, sf, md, usr, credits):
+        d = store.get(key)
+        if d is None:
+            d = store[key] = {"agent": {}, "surface": {}, "model": {}, "user": {}}
+        for dim, name in (("agent", ag), ("surface", sf), ("model", md), ("user", usr)):
+            m = d[dim]
+            m[name] = m.get(name, 0.0) + credits
+
+    for fname in names:
+        with open(os.path.join(LEDGER_DIR, fname)) as fh:
             for line in fh:
                 line = line.strip()
                 if not line:
@@ -627,30 +898,132 @@ def aggregate(year, month):
                     continue
                 ts_full = rec.get("ts") or ""
                 ts = ts_full[:10]
-                if not ts.startswith(prefix):
+                if not (start_s <= ts < end_s):
                     continue
                 credits = float(rec.get("credits") or 0)
-                ag = agent_bucket(rec.get("agent"))
-                day_agent[ts][ag] += credits
-                day_surface[ts][surface_bucket(rec.get("surface"), rec.get("agent"))] += credits
-                day_model[ts][model_bucket(rec.get("model"))] += credits
-
+                ag = rec.get("agent") or "other"
+                sf = surface_bucket(rec.get("surface"), rec.get("agent"))
+                md = model_bucket(rec.get("model"))
                 row_key, label, titled, chat_slot = session_key(rec.get("slot"), slot2title, sub_parent, wf_map)
                 usr = user_of_slot(rec.get("slot"))
-                day_user[ts][usr] += credits
+                bump(day, ts, ag, sf, md, usr, credits)
+                if hourly:
+                    bump(hour, ts_full[:13], ag, sf, md, usr, credits)
                 user_rows[usr].add(row_key)
-                s = sessions[row_key]
+                s = sessions.get(row_key)
+                if s is None:
+                    s = sessions[row_key] = {"label": "", "chat_slot": None, "total": 0.0, "agents": {},
+                                             "days": {}, "hours": {}, "start_ts": "", "titled": False}
                 s["label"] = label
                 s["chat_slot"] = chat_slot
                 s["total"] += credits
-                s["agents"][ag] += credits
+                s["agents"][ag] = s["agents"].get(ag, 0.0) + credits
                 if credits > 0:
-                    s["days"].add(ts)
+                    s["days"][ts] = s["days"].get(ts, 0.0) + credits
+                    if hourly:
+                        s["hours"][ts_full[:13]] = s["hours"].get(ts_full[:13], 0.0) + credits
                 if ts_full and (not s["start_ts"] or ts_full < s["start_ts"]):
                     s["start_ts"] = ts_full
                 s["titled"] = s["titled"] or titled
-    who = {"user_rows": user_rows, "user_of_slot": user_of_slot}
-    return day_agent, day_surface, day_model, day_user, sessions, links, who
+    users = {u for d in day.values() for u in d["user"]}
+    return {"start": start_s, "end": end_s, "hourly": bool(hourly), "day": day, "hour": hour,
+            "user_labels": {u: user_of_slot.label(u) for u in users},
+            "user_rows": {u: sorted(r) for u, r in user_rows.items()},
+            "sessions": sessions, "links": links}
+
+
+def merge_aggs(aggs):
+    """Combine full-fidelity aggregates of adjacent, non-overlapping ranges (oldest first) into the
+    aggregate of the whole range. Day values are disjoint so they just join; session rows are merged
+    from their raw per-day values (a session active in two months is ONE row, not two)."""
+    aggs = list(aggs)
+    out = {"start": min(a["start"] for a in aggs), "end": max(a["end"] for a in aggs), "hourly": False,
+           "day": {}, "hour": {}, "user_labels": {}, "user_rows": {}, "sessions": {}, "links": {}}
+    for a in aggs:
+        for ds, d in a["day"].items():
+            if ds in out["day"]:
+                raise ValueError(f"day {ds} appears in two aggregates")
+            out["day"][ds] = d
+        out["user_labels"].update(a["user_labels"])
+        out["links"].update(a["links"])
+        for u, rows in a["user_rows"].items():
+            out["user_rows"][u] = sorted(set(out["user_rows"].get(u, ())) | set(rows))
+        for k, s in a["sessions"].items():
+            t = out["sessions"].get(k)
+            if t is None:
+                out["sessions"][k] = {"label": s["label"], "chat_slot": s["chat_slot"], "total": s["total"],
+                                      "agents": dict(s["agents"]), "days": dict(s["days"]), "hours": {},
+                                      "start_ts": s["start_ts"], "titled": s["titled"]}
+                continue
+            t["label"] = s["label"] or t["label"]
+            t["chat_slot"] = s["chat_slot"] or t["chat_slot"]
+            t["total"] += s["total"]
+            for ag, c in s["agents"].items():
+                t["agents"][ag] = t["agents"].get(ag, 0.0) + c
+            for ds, c in s["days"].items():
+                t["days"][ds] = t["days"].get(ds, 0.0) + c
+            if s["start_ts"] and (not t["start_ts"] or s["start_ts"] < t["start_ts"]):
+                t["start_ts"] = s["start_ts"]
+            t["titled"] = t["titled"] or s["titled"]
+    return out
+
+
+def _legacy_tables(agg, level):
+    """Read-time bucketing: the agent set (AGENT_ORDER) folds raw agents into 'other' HERE, not in the
+    cache. Returns (slot_keys, day_agent, day_surface, day_model, day_user, sessions) keyed by x-axis slot."""
+    keys, _ = slot_keys(level, datetime.date.fromisoformat(agg["start"]))
+    src = agg["hour"] if level == "week" else agg["day"]
+    cut = {"year": 7}.get(level)       # year: day -> month key
+    tabs = {dim: defaultdict(lambda: defaultdict(float)) for dim in ("agent", "surface", "model", "user")}
+    for k, d in src.items():
+        slot = k[:cut] if cut else k
+        for dim, vals in d.items():
+            t = tabs[dim][slot]
+            for name, c in vals.items():
+                t[agent_bucket(name) if dim == "agent" else name] += c
+    sessions = {}
+    for k, s in agg["sessions"].items():
+        ag = defaultdict(float)
+        for a, c in s["agents"].items():
+            ag[agent_bucket(a)] += c
+        sessions[k] = {"label": s["label"], "chat_slot": s["chat_slot"], "total": s["total"], "agents": ag,
+                       "days": {d for d, c in s["days"].items() if c > 0}, "start_ts": s["start_ts"],
+                       "titled": s["titled"]}
+    return keys, tabs["agent"], tabs["surface"], tabs["model"], tabs["user"], sessions
+
+
+def aggregate(year, month):
+    """Aggregate one month's ledger (legacy shape used by the HTML report and --stats).
+
+    Returns (day_agent, day_surface, day_model, day_user, sessions, links, who)
+    where the first four are {date: {bucket: credits}} for the daily charts, `sessions`
+    is {row_key: {"label", "chat_slot", "total", "agents": {agent: credits},
+    "days": set(dates), "start_ts": str, "titled": bool}} for the per-session
+    table (subagents already chained to their parent session), `links` is
+    {child_slot: (kind, parent_slot)} for nesting (kind: fork | worker |
+    workflow), and `who` is {"user_rows", "user_of_slot"} for the by-user chart and --stats.
+    """
+    start = datetime.date(year, month, 1)
+    agg = collect(start, period_end("month", start))
+    return agg_to_legacy(agg, "month")
+
+
+class _Who:
+    def __init__(self, labels):
+        self.labels = labels
+
+    def label(self, k):
+        return self.labels.get(k, k)
+
+    def __call__(self, slot):
+        raise NotImplementedError("slot -> user is only available while collecting")
+
+
+def agg_to_legacy(agg, level):
+    _, da, dsf, dm, du, sessions = _legacy_tables(agg, level)
+    links = {c: tuple(v) for c, v in agg["links"].items()}
+    who = {"user_rows": {u: set(r) for u, r in agg["user_rows"].items()}, "user_of_slot": _Who(agg["user_labels"])}
+    return da, dsf, dm, du, sessions, links, who
 
 
 def _ordered_series(dates, day_bucket, order=None, top_n=None, overflow_label=None):
@@ -688,12 +1061,24 @@ def _bucket_totals(dates, day_bucket, keys):
 
 def build_month_data(year, month, day_agent, day_surface, day_model, day_user, sessions,
                      links=None, user_label=None):
-    links = links or {}
-    user_label = user_label or (lambda k: k)
     ndays = calendar.monthrange(year, month)[1]
     first = datetime.date(year, month, 1)
     dates = [(first + datetime.timedelta(days=i)).isoformat() for i in range(ndays)]
-    labels = [d[5:] for d in dates]  # MM-DD
+    return build_period_data(dates, [d[5:] for d in dates], day_agent, day_surface, day_model, day_user,
+                             sessions, links, user_label)
+
+
+def build_period_data(dates, labels, day_agent, day_surface, day_model, day_user, sessions,
+                      links=None, user_label=None, day_totals=None, ndays=None, rollup=False):
+    """Chart series, pies, cumulative line and session rows for one period.
+
+    `dates` are the x-axis slot keys (days, hours or months) that index the day_* tables;
+    `labels` their display text. day_totals: the per-DAY credit totals the headline total and
+    the active-day count come from (default: the slots themselves, i.e. a month). rollup=True
+    gives a flat list of sessions sorted by spend with no nesting (the year view).
+    """
+    links = links or {}
+    user_label = user_label or (lambda k: k)
 
     agent_series = _ordered_series(dates, day_agent, order=AGENT_ORDER)
     # Fixed surfaces first, then any other surface seen (e.g. slack) so no spend
@@ -723,18 +1108,19 @@ def build_month_data(year, month, day_agent, day_surface, day_model, day_user, s
         pies[name] = {b: round(v, 4) for b, v in t.items()}
 
     daily = [round(sum(day_agent.get(ds, {}).values()), 2) for ds in dates]
-    # Current month: no cumulative point after today (null), so the line stops
-    # at today instead of reading as a flat projection. Past months are full.
-    from zoneinfo import ZoneInfo
-    today_ds = datetime.datetime.now(ZoneInfo("America/Los_Angeles")).date().isoformat()
+    # The line stops at today (null after it) instead of reading as a flat projection.
+    # Slot keys are YYYY-MM-DD[THH] or YYYY-MM (year view): compare on the slot's own precision.
+    today_ds = today_pacific().isoformat()
     cumulative, run = [], 0.0
     for ds, v in zip(dates, daily):
         run += v
-        cumulative.append(round(run, 2) if ds <= today_ds else None)
+        cumulative.append(round(run, 2) if (ds[:7] <= today_ds[:7] if len(ds) == 7 else ds[:10] <= today_ds) else None)
 
-    total = round(sum(daily), 2)
+    day_totals = daily if day_totals is None else day_totals
+    total = round(sum(day_totals), 2)
     data_total = total
-    active_count = sum(1 for v in daily if v > 0)
+    active_count = sum(1 for v in day_totals if v > 0)
+    ndays = len(dates) if ndays is None else ndays
 
     # Per-session rows. Build each row keyed by its row_key (chat slot or a
     # non-session bucket label), then order them: titled chat sessions sorted by
@@ -760,6 +1146,11 @@ def build_month_data(year, month, day_agent, day_surface, day_model, day_user, s
             "depth": 0,
             "is_fork": False,
         }
+
+    if rollup:
+        rows = sorted(row_by_key.values(), key=lambda r: (-r["total"], r["key"]))
+        return _period_dict(labels, dates, agent_series, surface_series, model_series, user_series,
+                            user_colors, pies, rows, cumulative, total, active_count, ndays)
 
     # Nesting. `links` maps a session slot to (kind, parent slot), kind being
     # fork (forked_from), worker (created_by) or workflow (workflow run launched
@@ -846,18 +1237,25 @@ def build_month_data(year, month, day_agent, day_surface, day_model, day_user, s
 
     rows = titled_rows + other_rows
 
+    return _period_dict(labels, dates, agent_series, surface_series, model_series, user_series,
+                        user_colors, pies, rows, cumulative, total, active_count, ndays)
+
+
+def _period_dict(labels, keys, agents, surfaces, models, users, user_colors, pies, rows, cumulative,
+                 total, active, ndays):
     return {
         "labels": labels,
-        "agents": agent_series,
-        "surfaces": surface_series,
-        "models": model_series,
-        "users": user_series,
+        "keys": list(keys),
+        "agents": agents,
+        "surfaces": surfaces,
+        "models": models,
+        "users": users,
         "user_colors": user_colors,
         "pies": pies,
         "sessions": rows,
         "cumulative": cumulative,
         "total": total,
-        "active": active_count,
+        "active": active,
         "ndays": ndays,
     }
 
@@ -1222,11 +1620,7 @@ def compute_report(year, month, agents=None, top_n=DEFAULT_TOP_N, stats=False):
     """Data step shared by the HTML report and the app's JSON endpoint: fix the
     agent set, aggregate the ledger and return build_month_data()'s dict."""
     # Fix the agent set: explicit agents win; otherwise auto-discover top-N.
-    if agents:
-        set_agent_set(agents)
-    else:
-        set_agent_set(discover_top_agents(top_n) or ["kirocrew"])  # empty ledger -- keep the chart well-formed
-
+    set_agents(agents, top_n)
     day_agent, day_surface, day_model, day_user, sessions, links, who = aggregate(year, month)
     data = build_month_data(year, month, day_agent, day_surface, day_model, day_user, sessions,
                             links, who["user_of_slot"].label)
@@ -1235,19 +1629,41 @@ def compute_report(year, month, agents=None, top_n=DEFAULT_TOP_N, stats=False):
     return data
 
 
+def set_agents(agents=None, top_n=DEFAULT_TOP_N):
+    if agents:
+        set_agent_set(agents)
+    else:
+        set_agent_set(discover_top_agents(top_n) or ["kirocrew"])  # empty ledger -- keep the chart well-formed
+
+
+def view_data(agg, level):
+    """Build one period's chart data from a full-fidelity aggregate, using the CURRENT agent set
+    (call set_agents first). This is the read-time step: bucketing and top-N folding happen here."""
+    start = datetime.date.fromisoformat(agg["start"])
+    keys, labels = slot_keys(level, start)
+    _, da, dsf, dm, du, sessions = _legacy_tables(agg, level)
+    # Headline total and active days always come from per-DAY values, whatever the bar width.
+    end = period_end(level, start)
+    days = [(start + datetime.timedelta(days=i)).isoformat() for i in range((end - start).days)]
+    day_totals = [round(sum(agg["day"].get(d, {}).get("agent", {}).values()), 2) for d in days]
+    links = {c: tuple(v) for c, v in agg["links"].items()}
+    labels_of = agg["user_labels"]
+    return build_period_data(keys, labels, da, dsf, dm, du, sessions, links, lambda k: labels_of.get(k, k),
+                             day_totals=day_totals, ndays=len(days), rollup=(level == "year"))
+
+
 def _slot(color):
     """PALETTE index for a hex colour; -1 for the grey 'other' colour."""
     return PALETTE.index(color) if color in PALETTE else -1
 
 
-def report_json(year, month, agents=None, top_n=DEFAULT_TOP_N):
-    """compute_report() as plain JSON-able data for the app UI.
+def data_json(data):
+    """A period's chart data as plain JSON-able data for the app UI.
 
     Colours are palette slots (0..9, -1 = grey "other"), not hex, so the UI can
     map them to its own theme. Session rows carry label, depth, link kind and
     flags instead of HTML.
     """
-    data = compute_report(year, month, agents, top_n)
     surface_palette = PALETTE + [OTHER_COLOR]  # the report's positional palette has 11 entries
 
     def charts(name, series, colors):
@@ -1276,8 +1692,8 @@ def report_json(year, month, agents=None, top_n=DEFAULT_TOP_N):
             "segs": [{"name": n, "credits": round(c, 2), "slot": _slot(col)} for n, c, col in parts],
         })
     return {
-        "month": f"{year:04d}-{month:02d}", "total": data["total"], "active": data["active"],
-        "ndays": data["ndays"], "labels": data["labels"], "cumulative": data["cumulative"],
+        "total": data["total"], "active": data["active"],
+        "ndays": data["ndays"], "labels": data["labels"], "keys": data["keys"], "cumulative": data["cumulative"],
         "charts": [charts("agent", data["agents"], agent_slots),
                    charts("surface", data["surfaces"], positional(data["surfaces"])),
                    charts("model", data["models"], positional(data["models"])),
@@ -1285,6 +1701,15 @@ def report_json(year, month, agents=None, top_n=DEFAULT_TOP_N):
         "agent_order": list(AGENT_ORDER),
         "sessions": rows,
     }
+
+
+def report_json(year, month, agents=None, top_n=DEFAULT_TOP_N):
+    """One month as plain JSON-able data (kept for callers that want a single month)."""
+    out = data_json(compute_report(year, month, agents, top_n))
+    first = datetime.date(year, month, 1)
+    out.update({"month": f"{year:04d}-{month:02d}", "range": "month", "start": first.isoformat(),
+                "end": period_end("month", first).isoformat(), "resolution": "day"})
+    return out
 
 
 def render_report(year, month, agents=None, top_n=DEFAULT_TOP_N, stats=False, chart_js=None, nav=True):
@@ -1307,8 +1732,8 @@ def render_report(year, month, agents=None, top_n=DEFAULT_TOP_N, stats=False, ch
     next_name = datetime.date(next_y, next_m, 1).strftime("%B %Y")
 
     html = HTML_TEMPLATE.format(
-        title=f"Credit Spend Reporting \u2014 {month_name}",
-        heading=f"Credit Spend Reporting \u2014 {month_name}",
+        title=f"Kiro Crew Credit Usage \u2014 {month_name}",
+        heading=f"Kiro Crew Credit Usage \u2014 {month_name}",
         prev_file=prev_file,
         next_file=next_file,
         prev_name=prev_name,

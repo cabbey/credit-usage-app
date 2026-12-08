@@ -1,8 +1,8 @@
 {
   "name": "credit-usage-app",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "displayName": "Credit Spend Reporting",
-  "description": "Credit spend recorded by this gateway only (its local usage ledger). It does not include Kiro credit spend not associated with this gateway, such as the Kiro IDE, kiro-cli outside Crew, or Kiro web UIs. Shows month-at-a-glance pies, daily stacked bars with a cumulative line, and the nested session table, with a month picker; gaps in the charts are days with zero spend.",
+  "description": "Credit spend recorded by this gateway only (its local usage ledger). It does not include Kiro credit spend not associated with this gateway, such as the Kiro IDE, kiro-cli outside Crew, or Kiro web UIs. Shows week (hourly), month (daily) and year (monthly) views: at-a-glance pies, stacked bars with a cumulative line, and the session table, with a Week | Month | Year switch and period navigation limited to what the ledger covers; gaps in the charts are periods with zero spend.",
   "author": "cabbey",
   "iconPath": "assets/icon.png",
   "tags": [
