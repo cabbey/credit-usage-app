@@ -1,15 +1,17 @@
-# Credit Usage App
+# Credit Spend Reporting
 
-A Kiro Crew app that shows credit spend by month: stat cards, four "month at a glance" pies, daily stacked bar charts with a cumulative line, and a nested session table, with a month picker.
+Credit Spend Reporting is a Kiro Crew app that shows credit spend by month: stat cards, four "month at a glance" pies, daily stacked bar charts with a cumulative line, and a nested session table, with a month picker.
 
 It reports only what this gateway's local usage ledger recorded. Credit spend not associated with this gateway (the Kiro IDE, kiro-cli outside Crew, Kiro web UIs) is not included.
 
 ## Install
 
-Requires a Kiro Crew version that installs from a git URL (0.13.0 or later):
+The app requires Kiro Crew 0.15.0 or later (`minKiroCrewVersion`). Installing from a git URL alone needs 0.13.0 or later, so 0.15.0 is the stricter requirement.
+
+The app slug stays `credit-usage-app`, so commands and routes use that name:
 
 ```bash
-kirocrew app install https://github.com/<owner>/<repo>.git
+kirocrew app install https://github.com/cabbey/credit-usage-app.git
 kirocrew app enable credit-usage-app
 ```
 
@@ -40,5 +42,6 @@ Or press Update on the app's Library tile. Bump `version` in `app.json` and push
 app.json
 backend/server.py, backend/credit_usage_report.py
 ui/dist/index.mjs      committed build artifact, no build step
-assets/icon.png
+assets/icon.svg, icon-dark.svg (sources), icon.png, icon-dark.png
+ui/icon.png            sidebar icon (copy of assets/icon.png)
 ```

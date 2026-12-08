@@ -1,4 +1,4 @@
-"""Credit Usage App backend.
+"""Credit Spend Reporting backend.
 
 Serves the month data computed by credit_usage_report.report_json() so the app
 page draws the same numbers as the standalone report, with native components.

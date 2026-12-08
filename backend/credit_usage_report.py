@@ -1307,8 +1307,8 @@ def render_report(year, month, agents=None, top_n=DEFAULT_TOP_N, stats=False, ch
     next_name = datetime.date(next_y, next_m, 1).strftime("%B %Y")
 
     html = HTML_TEMPLATE.format(
-        title=f"Kiro Crew Credit Usage \u2014 {month_name}",
-        heading=f"Kiro Crew Credit Usage \u2014 {month_name}",
+        title=f"Credit Spend Reporting \u2014 {month_name}",
+        heading=f"Credit Spend Reporting \u2014 {month_name}",
         prev_file=prev_file,
         next_file=next_file,
         prev_name=prev_name,

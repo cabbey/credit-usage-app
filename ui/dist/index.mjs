@@ -1,4 +1,4 @@
-// Credit Usage App page. Plain ESM, no build step: react, the app SDK and its
+// Credit Spend Reporting page. Plain ESM, no build step: react, the app SDK and its
 // ui components come from the dashboard import map. The backend returns JSON
 // (GET /api/data); every chart is inline SVG coloured from the host theme tokens.
 import { createElement as h, Fragment, useEffect, useMemo, useRef, useState } from "react";
@@ -260,7 +260,7 @@ export default function CreditUsage() {
   return h("div", { className: "cu-wrap" },
     h("style", null, CSS),
     h("div", { className: "cu-bar-top", "data-testid": "cu-bar" },
-      h("div", { className: "cu-title" }, "Kiro Crew Credit Usage \u2014 " + monthLabel(month)), nav),
+      h("div", { className: "cu-title" }, "Credit Spend Reporting \u2014 " + monthLabel(month)), nav),
     h("div", { className: "cu-intro" },
       h("span", null, "Credit spend recorded by this gateway only; excludes IDE, CLI and web use."),
       h(Btn, { disabled: month === latest, onClick: () => setMonth(latest) }, "This month")),

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.1
+
+- Renamed to "Credit Spend Reporting" (display name, page label, page and report titles). The slug `credit-usage-app`, routes and API permissions are unchanged.
+- Requires Kiro Crew 0.15.0 or later (`minKiroCrewVersion`).
+- New store icon (five stacks of gold coins, light and dark variants) with an SVG source in `assets/icon.svg`.
+- Sidebar icon (`ui.pages[].iconUrl`) uses a copy of the icon at `ui/icon.png`.
+- Added a Source link to the store page.
+
 ## 0.3.0
 
 - First published release.
