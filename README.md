@@ -27,8 +27,8 @@ The app declares only `permissions.api`: `/apps/credit-usage-app/api` and `/apps
 - Range: the earliest week, month or year you can open is the one holding the first ledger day file; the latest is the current period. Anything else returns HTTP 400. The cumulative line stops at today.
 - Week hours are the local wall-clock hour as written in each ledger record (`ts[:13]`). When clocks fall back, the repeated 01:00 hour lands in one bar (twice as tall); spring forward has no 02:00 bar.
 - Sessions: month and week keep the nested table. The year is a flat roll-up sorted by spend. Pages hold 100 rows; "Load more" appends the next page. Pages break only between top-level rows, so children stay with their parent.
-- Caching: closed weeks and months are cached under the app's data directory (`~/.kiro/crew/apps/credit-usage-app/data/cache`) as full-fidelity aggregates (all agents, models, surfaces, users and session rows with per-day, and for weeks per-hour, values). The top-8 agent fold, colour slots, pies, the year cut and pagination are applied when a response is built, so a cached period and a fresh one always use the same agent set. A year is merged from its months (closed ones from the cache, the current one fresh). The current period is recomputed on every request. Entries are fingerprint-validated and written atomically; a corrupt entry is recomputed.
-- Subagent parents: `cache/subagent-parents.json` remembers which session spawned each subagent. Only new or changed transcripts and ledger day files are read. A parent that was found is final. A subagent with no parent is retried only when a transcript starts to reference it, when its state file names it, or about every 20 requests.
+- Caching: closed weeks and months are cached under the app's data directory (`~/.kiro/crew/apps/credit-usage-app/data/cache`) as full-fidelity aggregates (all agents, models, surfaces, users and session rows with per-day, and for weeks per-hour, values). The top-8 agent fold, colour slots, pies, the year cut and pagination are applied when a response is built, so a cached period and a fresh one always use the same agent set. A year is merged from its months (closed ones from the cache, the current one fresh). The current period is recomputed on every request. Entries are fingerprint-validated and written atomically; a corrupt or odd-shaped entry (including valid JSON that is not a cache entry) is recomputed.
+- Subagent parents: `cache/subagent-parents.json` remembers which session spawned each subagent. Only new or changed transcripts and ledger day files are read. A parent that was found is final. A subagent with no parent is retried only when a transcript starts to reference it, when its state file names it, or on the first request after the backend starts and then about every 10 to 20 requests.
 - Responses carry ETag and Last-Modified (the ETag covers range, start and paging) and honor conditional requests (304). Check order: 401, 400, 304, 200.
 - Requests must carry the gateway's proxy signature, except `/health`.
 - `backend/credit_usage_report.py` is bundled. Set `CREDIT_USAGE_REPORT_DIR` to load a different copy of that module.
@@ -49,10 +49,10 @@ The JSON holds `range`, `start`, `end` (exclusive), `resolution` (`hour`, `day`,
 ## Tests
 
 ```bash
-python3 -m pytest tests/test_ranges.py -q
+python3 -m pytest tests -q
 ```
 
-The tests read the real ledger and session files (never write them) and use a temporary copy of the ledger where they change files.
+The suite is self-contained: it builds a small synthetic ledger and session folders in a temporary directory. Tests that are parametrized over "real" also run against a copy of your real ledger when one exists (the real files are only read) and skip otherwise. Set `CREDIT_USAGE_BASELINE_HTML` to a saved standalone report to enable the byte-for-byte comparison.
 
 ## Update
 

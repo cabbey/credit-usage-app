@@ -319,11 +319,15 @@ export default function CreditUsage() {
   const [more, setMore] = useState({ rows: [], next: undefined, busy: false, error: null });
   const [off, setOff] = useState({});
 
+  const seq = useRef(0);  // bumped whenever the request changes; a late "Load more" for an older one is dropped
+
   useEffect(() => {
     let live = true;
+    seq.current += 1;
+    setMore({ rows: [], next: undefined, busy: false, error: null });
     setState((s) => ({ ...s, loading: true, error: null }));
     api.get(query(req))
-      .then((data) => { if (live) { setState({ data }); setMore({ rows: [], next: undefined, busy: false, error: null }); } })
+      .then((data) => { if (live) setState({ data }); })
       .catch((e) => live && setState({ error: String((e && e.body) || (e && e.message) || e) }));
     return () => { live = false; };
   }, [req.level, req.start]);
@@ -378,10 +382,13 @@ export default function CreditUsage() {
   const rows = d ? [...d.sessions, ...more.rows.filter((r) => !d.sessions.some((x) => x.key === r.key))] : [];
   const next = more.next !== undefined ? more.next : d ? d.sessions_next : null;
   const loadMore = () => {
+    if (state.loading || more.busy) return;
+    const mine = seq.current;
+    const current = () => seq.current === mine;
     setMore((m) => ({ ...m, busy: true, error: null }));
     api.get(query(req, `&sessions_offset=${next}`))
-      .then((p) => setMore((m) => ({ rows: [...m.rows, ...p.sessions], next: p.sessions_next, busy: false, error: null })))
-      .catch((e) => setMore((m) => ({ ...m, busy: false, error: String((e && e.body) || (e && e.message) || e) })));
+      .then((p) => current() && setMore((m) => ({ rows: [...m.rows, ...p.sessions], next: p.sessions_next, busy: false, error: null })))
+      .catch((e) => current() && setMore((m) => ({ ...m, busy: false, error: String((e && e.body) || (e && e.message) || e) })));
   };
 
   const title = STR.app + " \u2014 " + (d ? periodTitle(level, d.start, d.end) : "");
@@ -427,7 +434,7 @@ export default function CreditUsage() {
         h(SessionTable, { rows, agentItems, level }),
         (d.sessions_total > PAGE_MIN(d) || next != null) && h("div", { className: "cu-more" },
           h("span", null, STR.showing + rows.length + STR.of + d.sessions_total),
-          next != null && h(Btn, { disabled: more.busy, onClick: loadMore }, more.busy ? STR.loadingMore : STR.loadMore),
+          next != null && h(Btn, { disabled: more.busy || state.loading, onClick: loadMore }, more.busy ? STR.loadingMore : STR.loadMore),
           more.error && h("span", { style: { color: "var(--danger)" } }, STR.loadFail + more.error)))));
 }
 

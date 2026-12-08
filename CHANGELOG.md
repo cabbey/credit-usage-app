@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.1
+
+- Fixed: a memoized closed period no longer keeps an old `latest`, `earliest`, `today` or `first_day`; they are applied to a copy on every request, so the next arrow and "This week/month" stay right after a rollover.
+- Fixed: a late "Load more" response for an earlier period is ignored, the button is disabled while a period loads, and the extra rows reset as soon as the period changes.
+- Fixed: a cache file that is valid JSON but not a cache entry (a list, wrong inner shape) is a miss and is rewritten, instead of failing the request for good. Unexpected errors now return a 500 JSON body instead of dropping the connection.
+- The backend is threaded (daemon threads) with a 10 second socket timeout, so one idle connection no longer blocks other requests.
+- A `nan` proxy timestamp is rejected, and the cache fingerprint uses Pacific time for the period end.
+- The test suite is self-contained (synthetic ledger in a temporary directory); real-ledger runs are optional extras. Several weak assertions were made real, and tests cover the memo, odd cache files, closed-year 304, the 500 path and idle connections.
+
 ## 0.4.0
 
 - Week | Month | Year levels. Week: Monday to Sunday (Pacific dates) with 168 hourly bars and day-boundary labels. Year: calendar year with monthly bars and a flat top-sessions roll-up. Click a year-chart month bar to open the month, or a month-chart day bar to open its week.

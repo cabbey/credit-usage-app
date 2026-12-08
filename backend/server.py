@@ -25,7 +25,9 @@ import sys
 import tempfile
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from zoneinfo import ZoneInfo
 from urllib.parse import parse_qs, urlparse
 
 PORT = int(os.environ.get("PORT", 9100))
@@ -104,14 +106,43 @@ def _cache_path(level, pid):
     return os.path.join(CACHE_DIR, f"{level}-{pid}.json")
 
 
+def _num_map(m):
+    return isinstance(m, dict) and all(isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool)
+                                       for k, v in m.items())
+
+
+def _valid_agg(a):
+    """True when `a` has the shape collect() returns. Anything else in a cache file is a miss.
+    shortcut: checks shape and number types, not that the numbers add up (see the fingerprint note)."""
+    try:
+        if not isinstance(a, dict) or not all(isinstance(a.get(k), str) for k in ("start", "end")):
+            return False
+        for store in (a["day"], a["hour"]):
+            if not isinstance(store, dict) or not all(
+                    isinstance(d, dict) and all(_num_map(d.get(dim)) for dim in ("agent", "surface", "model", "user"))
+                    for d in store.values()):
+                return False
+        if not all(isinstance(a.get(k), dict) for k in ("user_labels", "user_rows", "sessions", "links")):
+            return False
+        if not all(isinstance(r, list) for r in a["user_rows"].values()):
+            return False
+        if not all(isinstance(v, list) and len(v) == 2 for v in a["links"].values()):
+            return False
+        return all(isinstance(s, dict) and isinstance(s.get("total"), (int, float)) and isinstance(s.get("label"), str)
+                   and _num_map(s.get("agents")) and _num_map(s.get("days")) and _num_map(s.get("hours"))
+                   and isinstance(s.get("start_ts"), str) for s in a["sessions"].values())
+    except (KeyError, TypeError, AttributeError):
+        return False
+
+
 def _cache_read(level, pid, fp):
     try:
         with open(_cache_path(level, pid), encoding="utf-8") as fh:
             entry = json.load(fh)
-        if entry.get("fp") == fp and isinstance(entry.get("data"), dict):
+        if isinstance(entry, dict) and entry.get("fp") == fp and _valid_agg(entry.get("data")):
             return entry["data"]
-    except (OSError, ValueError):
-        pass  # missing or corrupt: recompute
+    except Exception:  # noqa: BLE001 - missing, unreadable, corrupt or odd-shaped: recompute
+        pass
     return None
 
 
@@ -187,7 +218,7 @@ def fingerprint(ctx, level, start):
     """
     cur = ctx.cur
     end = cur.period_end(level, start)
-    end_ts = datetime.datetime(end.year, end.month, end.day).timestamp()
+    end_ts = datetime.datetime(end.year, end.month, end.day, tzinfo=ZoneInfo(cur.PACIFIC)).timestamp()
     parts, newest, subs = [], 0.0, {}
     for ds in ctx.days:
         if not start.isoformat() <= ds < end.isoformat():
@@ -275,24 +306,27 @@ def view_of(ctx, level, start, closed, fp, agents):
     """The period's payload before pagination. Bucketing happens here, with the agent set of NOW."""
     cur = ctx.cur
     key = (level, start, fp, tuple(agents)) if closed else None
-    if key and key in _VIEWS:
-        return _VIEWS[key]
-    agg = get_agg(ctx, level, start)
-    cur.set_agent_set(agents)
-    data = cur.data_json(cur.view_data(agg, level))
-    end = cur.period_end(level, start)
+    base = _VIEWS.get(key) if key else None
+    if base is None:
+        agg = get_agg(ctx, level, start)
+        cur.set_agent_set(agents)
+        base = cur.data_json(cur.view_data(agg, level))
+        end = cur.period_end(level, start)
+        base.update({"range": level, "start": start.isoformat(), "end": end.isoformat(),
+                     "resolution": {"week": "hour", "month": "day", "year": "month"}[level],
+                     "hourly": level == "week"})
+        if level == "month":
+            base["month"] = cur.period_id(level, start)
+        if key:
+            if len(_VIEWS) >= _VIEWS_MAX:
+                _VIEWS.pop(next(iter(_VIEWS)))
+            _VIEWS[key] = base
+    # What depends on today and the ledger listing is applied on every call, to a copy: a memoized
+    # closed period must not keep an old "latest" after a week or month rolls over.
+    data = dict(base)
     lo, hi = cur.period_bounds(level, ctx.today, ctx.days)
-    data.update({"range": level, "start": start.isoformat(), "end": end.isoformat(),
-                 "resolution": {"week": "hour", "month": "day", "year": "month"}[level],
-                 "earliest": cur.period_id(level, lo), "latest": cur.period_id(level, hi),
-                 "hourly": level == "week", "today": ctx.today.isoformat(),
-                 "first_day": ctx.days[0] if ctx.days else None})
-    if level == "month":
-        data["month"] = cur.period_id(level, start)
-    if key:
-        if len(_VIEWS) >= _VIEWS_MAX:
-            _VIEWS.pop(next(iter(_VIEWS)))
-        _VIEWS[key] = data
+    data.update({"earliest": cur.period_id(level, lo), "latest": cur.period_id(level, hi),
+                 "today": ctx.today.isoformat(), "first_day": ctx.days[0] if ctx.days else None})
     return data
 
 
@@ -381,7 +415,7 @@ def verify(handler):
         return False
     ts, mac = header.split(":", 1)
     try:
-        if abs(time.time() - float(ts)) > 60:
+        if not abs(time.time() - float(ts)) <= 60:  # also rejects nan
             return False
     except ValueError:
         return False
@@ -392,6 +426,8 @@ def verify(handler):
 
 
 class Handler(BaseHTTPRequestHandler):
+    timeout = 10  # socket timeout: an idle or half-sent request cannot hold a thread forever
+
     def do_GET(self):
         url = urlparse(self.path)
         if url.path == "/health":
@@ -409,6 +445,9 @@ class Handler(BaseHTTPRequestHandler):
                 data, etag, last_mod, closed = build_data(level, start, offset, limit)
             except ValueError as e:
                 return self._send(400, json.dumps({"error": str(e)}).encode(), "application/json")
+            except Exception:  # noqa: BLE001 - never drop the connection; the traceback goes to stderr
+                traceback.print_exc()
+                return self._send(500, b'{"error":"internal error"}', "application/json")
             if _not_modified(self, etag, last_mod):
                 return self._send(304, b"", "application/json", etag=etag, last_mod=last_mod, closed=closed)
             return self._send(200, json.dumps(data).encode("utf-8"), "application/json",
@@ -435,8 +474,9 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-class Server(HTTPServer):
+class Server(ThreadingHTTPServer):
     allow_reuse_address = not sys.platform.startswith("win")
+    daemon_threads = True  # shared state is guarded by LOCK
 
 
 if __name__ == "__main__":
