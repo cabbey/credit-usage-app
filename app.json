@@ -1,0 +1,34 @@
+{
+  "name": "credit-usage-app",
+  "version": "0.3.0",
+  "displayName": "Credit Usage App",
+  "description": "Credit spend recorded by this gateway only (its local usage ledger). It does not include Kiro credit spend not associated with this gateway, such as the Kiro IDE, kiro-cli outside Crew, or Kiro web UIs. Shows month-at-a-glance pies, daily stacked bars with a cumulative line, and the nested session table, with a month picker; gaps in the charts are days with zero spend.",
+  "author": "cabbey",
+  "iconPath": "assets/icon.png",
+  "tags": [
+    "usage",
+    "credits",
+    "report"
+  ],
+  "backend": {
+    "entryPoint": "backend/server.py",
+    "port": "auto",
+    "healthCheck": "/health",
+    "type": "python"
+  },
+  "ui": {
+    "entry": "dist/index.mjs",
+    "pages": [
+      {
+        "route": "/apps/credit-usage-app",
+        "label": "Credit Usage"
+      }
+    ]
+  },
+  "permissions": {
+    "api": [
+      "/apps/credit-usage-app/api",
+      "/apps/credit-usage-app/api/*"
+    ]
+  }
+}
