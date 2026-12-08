@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.2
+
+- Version bump so an installed copy updates: the 0.3.1 coin icons and rename were never applied to the live install, which kept the 0.3.0 placeholder square. No icon path changes: `iconPath`, `iconPathDark` and `ui.pages[0].iconUrl` stay as in 0.3.1.
+
 ## 0.3.1
 
 - Renamed to "Credit Spend Reporting" (display name, page label, page and report titles). The slug `credit-usage-app`, routes and API permissions are unchanged.
