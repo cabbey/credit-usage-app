@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.2
+
+- Fixed: week view x-axis labels show the weekday only (`Mon`, `Tue`, ...) so they are no longer clipped; tooltips keep the full date and hour. On very narrow charts the 6-hourly ticks are dropped so the weekday labels never overlap.
+- Changed: the pie legends lay out in two columns when the card is wide enough (a CSS grid, capped at two, long labels wrap) and stay one column when narrow. Pie size, the click-to-hide toggle and the font are unchanged.
+
 ## 0.4.1
 
 - Fixed: a memoized closed period no longer keeps an old `latest`, `earliest`, `today` or `first_day`; they are applied to a copy on every request, so the next arrow and "This week/month" stay right after a rollover.

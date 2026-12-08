@@ -88,13 +88,14 @@ const slotName = (res, key) => {
   const day = fmt(key, { weekday: "short", month: "short", day: "numeric" });
   return res === "hour" ? `${day} ${key.slice(11)}:00` : day;
 };
-// Label under a bar, or null to skip it (168 hourly bars: day boundaries and every 6th hour).
-const axisLabel = (res, key) => {
+// Label under a bar, or null to skip it (168 hourly bars: weekday at each midnight and every 6th hour;
+// `sparse` drops the hour ticks when 6 bars are narrower than the rotated 11px text).
+const axisLabel = (res, key, sparse) => {
   if (res === "month") return fmt(key + "-01", { month: "short" });
   if (res === "day") return key.slice(5);
   const hh = +key.slice(11);
-  if (hh === 0) return fmt(key, { weekday: "short" }) + " " + key.slice(5, 10);
-  return hh % 6 === 0 ? pad(hh) + ":00" : null;
+  if (hh === 0) return fmt(key, { weekday: "short" });
+  return hh % 6 === 0 && !sparse ? pad(hh) + ":00" : null;
 };
 const n1 = (v) => v.toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
 const n2 = (v) => v.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -117,7 +118,10 @@ const CSS = `
 .cu-pie svg{display:block;width:260px;height:260px;flex:none}
 .cu-lab{font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin:0 0 8px;align-self:flex-start}
 .cu-legend{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:14px;line-height:1.3;color:var(--text)}
-.cu-legend.col{flex-direction:column;flex-wrap:nowrap;gap:4px;width:100%;margin-top:8px}
+.cu-legend.col{display:grid;grid-template-columns:repeat(auto-fit,minmax(max(150px,45%),1fr));gap:4px 16px;width:100%;margin-top:8px}
+.cu-legend.col .cu-it{align-items:flex-start;min-width:0}
+.cu-legend.col .cu-sw{margin-top:2px}
+.cu-legend.col .t{min-width:0;overflow-wrap:anywhere}
 .cu-it{display:inline-flex;align-items:center;gap:8px;cursor:pointer;background:none;border:0;padding:0;font:inherit;color:inherit;text-align:left}
 .cu-it.off .t{text-decoration:line-through;opacity:.5}
 .cu-sw{width:14px;height:14px;border-radius:2px;flex:none;display:inline-block}
@@ -255,7 +259,7 @@ function BarChart({ keys, res, cats, cumulative, off, onBarClick, canClick }) {
       bars,
       h("polyline", { points: line, fill: "none", stroke: "var(--text-strong)", strokeWidth: 2.5, strokeLinejoin: "round" }),
       keys.map((k, i) => {
-        const l = axisLabel(res, k);
+        const l = axisLabel(res, k, step * 6 < 14);
         return l == null ? null : h("text", { key: k, className: "cu-axis", textAnchor: "end",
           transform: `translate(${x(i) + step / 2 + 4},${m.t + ih + 8}) rotate(-90)`, dominantBaseline: "middle", style: { fontSize: 11 } }, l);
       }),
