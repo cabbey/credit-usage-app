@@ -563,7 +563,7 @@ CONDUCTOR_LABEL = "Conductor"
 def parse_month(arg):
     """Accept YYYY-MM (or YYYY/MM) and return (year, month)."""
     if arg is None:
-        today = datetime.date.today()
+        today = today_local()
         return today.year, today.month
     arg = arg.strip().replace("/", "-")
     try:
@@ -740,15 +740,64 @@ def build_user_resolver(sub_parent, wf_map):
     return user_of_slot
 
 
-PACIFIC = "America/Los_Angeles"
 LEVELS = ("week", "month", "year")
 _DAY_FILE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.jsonl$")
 
 
-def today_pacific():
-    """Today's date on the Pacific wall clock (the same clock the ledger's `ts` is written in)."""
+# ---- the zone everything is bucketed in: this host's local zone, resolved on every call ---------
+def local_zone():
+    """The host's local time zone, looked up fresh each call so a zone change takes effect at once.
+
+    Order: $TZ when it names an IANA zone, the /etc/localtime symlink target, /etc/timezone, then
+    the system's current UTC offset (datetime.astimezone()), which is a FIXED offset: it has no DST
+    rules, so the bars of a DST week would be off by an hour after the change.
+    shortcut: a POSIX TZ string such as 'EST5EDT,M3.2.0' is not an IANA key and falls through to the
+    next source; upgrade when a host that needs it shows up.
+    """
     from zoneinfo import ZoneInfo
-    return datetime.datetime.now(ZoneInfo(PACIFIC)).date()
+    cands = []
+    tz = os.environ.get("TZ", "").lstrip(":").strip()
+    if tz:
+        cands.append(tz)
+    try:
+        link = os.path.realpath("/etc/localtime")
+        if "/zoneinfo/" in link:
+            cands.append(link.split("/zoneinfo/", 1)[1])
+    except OSError:
+        pass
+    try:
+        with open("/etc/timezone") as fh:
+            cands.append(fh.read().strip())
+    except OSError:
+        pass
+    for name in cands:
+        try:
+            return ZoneInfo(name)
+        except (ValueError, OSError, KeyError):   # ZoneInfoNotFoundError is a KeyError
+            continue
+    return datetime.datetime.now().astimezone().tzinfo
+
+
+def zone_name(zone=None):
+    """Display/cache name of a zone: the IANA key ('Asia/Tokyo'), else its abbreviation ('JST')."""
+    zone = zone or local_zone()
+    return getattr(zone, "key", None) or datetime.datetime.now(zone).tzname() or "local"
+
+
+def today_local(zone=None):
+    """Today's date on the local wall clock."""
+    return datetime.datetime.now(zone or local_zone()).date()
+
+
+def ts_local(ts, zone):
+    """A ledger `ts` as an aware datetime in `zone`, or None when it is not an ISO timestamp.
+    The ledger writes aware ISO strings with an offset (2026-12-09T00:42:55.9-08:00); those are converted.
+    A naive one is taken to be wall-clock time in `zone`."""
+    try:
+        dt = datetime.datetime.fromisoformat(ts[:-1] + "+00:00" if ts.endswith("Z") else ts)
+    except (ValueError, AttributeError):
+        return None
+    return dt.astimezone(zone) if dt.tzinfo else dt.replace(tzinfo=zone)
 
 
 # ---- periods: week (Monday-Sunday) | month | calendar year -------------------------------------
@@ -789,7 +838,7 @@ def period_id(level, start):
 
 def period_bounds(level, today=None, days=None):
     """(earliest, latest) period start dates: the period holding the first ledger day, and the current one."""
-    today = today or today_pacific()
+    today = today or today_local()
     days = ledger_days() if days is None else days
     latest = period_start(level, today)
     first = datetime.date.fromisoformat(days[0]) if days else today
@@ -799,7 +848,7 @@ def period_bounds(level, today=None, days=None):
 def parse_period(level, arg, today=None, days=None):
     """Validate a request's (range, start) -> period start date. ValueError (message for a 400)
     when malformed, not a period start, or outside [earliest, latest]."""
-    today = today or today_pacific()
+    today = today or today_local()
     if level not in LEVELS:
         raise ValueError("range must be week, month or year")
     lo, hi = period_bounds(level, today, days)
@@ -848,9 +897,14 @@ def slot_keys(level, start):
 # agent names (the top-N "other" fold happens when a view is built), every model/surface/user,
 # every session row with its raw per-day (and, for a week, per-hour) credits. It is plain JSON,
 # so the app can cache it on disk and build any view from it later.
-# DST: the hour bucket is the local wall-clock hour as written, ts[:13]. When clocks fall back the
-# repeated 01:00 hour has two offsets and lands in one bar; spring forward has no 02:00 bar.
-def collect(start, end, hourly=False):
+# Zone: every ts is converted into the host's local zone (local_zone()) and bucketed by that wall
+# clock: the day by its local date, the week's hour bar by its local 'YYYY-MM-DDTHH'. Day files are
+# named by the zone the ledger was WRITTEN in, so the files a period can touch are the ones from the day
+# before its start to its (exclusive) end day: no zone is more than a day away.
+# DST: when clocks fall back the repeated 01:00 hour has two offsets and lands in one bar (twice as
+# tall); spring forward has no 02:00 bar. A week is always 168 keys; those two bars are the exception.
+def collect(start, end, hourly=False, zone=None):
+    zone = zone or local_zone()
     start_s = start if isinstance(start, str) else start.isoformat()
     end_s = end if isinstance(end, str) else end.isoformat()
     day = {}
@@ -858,8 +912,9 @@ def collect(start, end, hourly=False):
     user_rows = defaultdict(set)
     sessions = {}
     try:
+        lo_file = (datetime.date.fromisoformat(start_s) - datetime.timedelta(days=1)).isoformat()
         names = sorted(n for n in os.listdir(LEDGER_DIR)
-                       if _DAY_FILE.match(n) and start_s <= n[:10] < end_s)
+                       if _DAY_FILE.match(n) and lo_file <= n[:10] <= end_s)
     except OSError:
         names = []
     if not names:   # nothing to read: skip the (costly) session/title loading
@@ -897,9 +952,13 @@ def collect(start, end, hourly=False):
                 except json.JSONDecodeError:
                     continue
                 ts_full = rec.get("ts") or ""
-                ts = ts_full[:10]
+                loc = ts_local(ts_full, zone)
+                if loc is None:
+                    continue
+                ts = loc.date().isoformat()
                 if not (start_s <= ts < end_s):
                     continue
+                hr = loc.strftime("%Y-%m-%dT%H")
                 credits = float(rec.get("credits") or 0)
                 ag = rec.get("agent") or "other"
                 sf = surface_bucket(rec.get("surface"), rec.get("agent"))
@@ -908,7 +967,7 @@ def collect(start, end, hourly=False):
                 usr = user_of_slot(rec.get("slot"))
                 bump(day, ts, ag, sf, md, usr, credits)
                 if hourly:
-                    bump(hour, ts_full[:13], ag, sf, md, usr, credits)
+                    bump(hour, hr, ag, sf, md, usr, credits)
                 user_rows[usr].add(row_key)
                 s = sessions.get(row_key)
                 if s is None:
@@ -921,7 +980,7 @@ def collect(start, end, hourly=False):
                 if credits > 0:
                     s["days"][ts] = s["days"].get(ts, 0.0) + credits
                     if hourly:
-                        s["hours"][ts_full[:13]] = s["hours"].get(ts_full[:13], 0.0) + credits
+                        s["hours"][hr] = s["hours"].get(hr, 0.0) + credits
                 if ts_full and (not s["start_ts"] or ts_full < s["start_ts"]):
                     s["start_ts"] = ts_full
                 s["titled"] = s["titled"] or titled
@@ -1069,7 +1128,7 @@ def build_month_data(year, month, day_agent, day_surface, day_model, day_user, s
 
 
 def build_period_data(dates, labels, day_agent, day_surface, day_model, day_user, sessions,
-                      links=None, user_label=None, day_totals=None, ndays=None, rollup=False):
+                      links=None, user_label=None, day_totals=None, ndays=None, rollup=False, today=None):
     """Chart series, pies, cumulative line and session rows for one period.
 
     `dates` are the x-axis slot keys (days, hours or months) that index the day_* tables;
@@ -1110,7 +1169,7 @@ def build_period_data(dates, labels, day_agent, day_surface, day_model, day_user
     daily = [round(sum(day_agent.get(ds, {}).values()), 2) for ds in dates]
     # The line stops at today (null after it) instead of reading as a flat projection.
     # Slot keys are YYYY-MM-DD[THH] or YYYY-MM (year view): compare on the slot's own precision.
-    today_ds = today_pacific().isoformat()
+    today_ds = (today or today_local()).isoformat()
     cumulative, run = [], 0.0
     for ds, v in zip(dates, daily):
         run += v
@@ -1433,7 +1492,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     <div class="sub"><b>Covers credit spend recorded by this gateway only (its local usage ledger). It does not include Kiro credit spend not associated with this gateway, such as the Kiro IDE, kiro-cli outside Crew, or Kiro web UIs.</b><br>Daily credit spend from the local token ledger. Continuous calendar
       x-axis &mdash; <b>gaps are days with zero spend</b>. Bars stack by category (left axis);
       the line is the running cumulative total (right axis).<br>
-      <b>{total}</b> credits total &middot; {active} active of {ndays} days.</div>
+      <b>{total}</b> credits total &middot; {active} active of {ndays} days. Days are in {tz}.</div>
 
     <div class="sect"><h2>Month at a glance</h2></div>
     <div class="lab">share of the month's credits; slice colors match the bar charts below</div>
@@ -1636,7 +1695,7 @@ def set_agents(agents=None, top_n=DEFAULT_TOP_N):
         set_agent_set(discover_top_agents(top_n) or ["kirocrew"])  # empty ledger -- keep the chart well-formed
 
 
-def view_data(agg, level):
+def view_data(agg, level, today=None):
     """Build one period's chart data from a full-fidelity aggregate, using the CURRENT agent set
     (call set_agents first). This is the read-time step: bucketing and top-N folding happen here."""
     start = datetime.date.fromisoformat(agg["start"])
@@ -1649,7 +1708,7 @@ def view_data(agg, level):
     links = {c: tuple(v) for c, v in agg["links"].items()}
     labels_of = agg["user_labels"]
     return build_period_data(keys, labels, da, dsf, dm, du, sessions, links, lambda k: labels_of.get(k, k),
-                             day_totals=day_totals, ndays=len(days), rollup=(level == "year"))
+                             day_totals=day_totals, ndays=len(days), rollup=(level == "year"), today=today)
 
 
 def _slot(color):
@@ -1708,7 +1767,7 @@ def report_json(year, month, agents=None, top_n=DEFAULT_TOP_N):
     out = data_json(compute_report(year, month, agents, top_n))
     first = datetime.date(year, month, 1)
     out.update({"month": f"{year:04d}-{month:02d}", "range": "month", "start": first.isoformat(),
-                "end": period_end("month", first).isoformat(), "resolution": "day"})
+                "end": period_end("month", first).isoformat(), "resolution": "day", "tz": zone_name()})
     return out
 
 
@@ -1741,6 +1800,7 @@ def render_report(year, month, agents=None, top_n=DEFAULT_TOP_N, stats=False, ch
         total=f"{data['total']:,.2f}",
         active=data["active"],
         ndays=data["ndays"],
+        tz=zone_name(),
         labels=json.dumps(data["labels"]),
         agent_data=json.dumps(data["agents"]),
         surface_data=json.dumps(data["surfaces"]),

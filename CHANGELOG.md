@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.3
+
+- Changed: all day, hour, week, month and year bucketing, "today", the cumulative-line stop and the earliest/latest bounds now use the local time zone of the gateway host (resolved on every request from `$TZ`, `/etc/localtime`, `/etc/timezone`, then the system UTC offset) instead of America/Los_Angeles. Weeks still run Monday to Sunday.
+- Ledger `ts` values (aware ISO with an offset) are converted into that zone before bucketing; a naive `ts` is read as wall-clock time in that zone. A period reads the day files from the day before its start to its end day, because files are named by the zone they were written in.
+- The zone name is in the cache key and the ETag, so changing the host zone re-buckets closed periods instead of serving stale ones. The API payload carries `tz`, and the intro line says "Days and hours are in <zone>." The standalone HTML report says it too. With the host in Pacific time, totals and buckets are unchanged.
+- DST is as before: a week has 168 hourly keys, the repeated fall-back hour is one bar (twice as tall), and the skipped spring-forward hour has no spend.
+- Tests: the same ledger under America/Los_Angeles, Asia/Tokyo and Europe/London (days, week and month boundaries move, totals do not), DST days, zone resolution, and the zone in the cache key.
+
 ## 0.4.2
 
 - Fixed: week view x-axis labels show the weekday only (`Mon`, `Tue`, ...) so they are no longer clipped; tooltips keep the full date and hour. On very narrow charts the 6-hourly ticks are dropped so the weekday labels never overlap.

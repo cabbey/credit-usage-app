@@ -27,7 +27,6 @@ import threading
 import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from zoneinfo import ZoneInfo
 from urllib.parse import parse_qs, urlparse
 
 PORT = int(os.environ.get("PORT", 9100))
@@ -47,10 +46,10 @@ def _load_report():
 
 # --- Periods ----------------------------------------------------------------------------------
 # GET /api/data?range=week|month|year&start=<id>&sessions_offset=N&sessions_limit=N
-#   week  start = the Monday (YYYY-MM-DD, Mon-Sun, Pacific dates)
+#   week  start = the Monday (YYYY-MM-DD, Mon-Sun, local dates)
 #   month start = YYYY-MM (or YYYY-MM-01)        year start = YYYY (calendar year)
 # Bounds come from the ledger itself: earliest = the period holding the first day file, latest = the
-# current period (Pacific date). Anything outside, or malformed, is a 400.
+# current period (today in the host's local zone, resolved on every request). Anything outside, or malformed, is a 400.
 DEFAULT_LIMIT = 100
 MAX_LIMIT = 500
 
@@ -59,7 +58,7 @@ def parse_request(cur, q):
     """-> (level, start_date, offset, limit); ValueError (a 400) when anything is malformed or out of bounds."""
     one = lambda k: (q.get(k) or [None])[0]
     level = one("range") or "month"
-    start = cur.parse_period(level, one("start"), cur.today_pacific())
+    start = cur.parse_period(level, one("start"), cur.today_local())
     nums = []
     for key, default, lo, hi in (("sessions_offset", 0, 0, 10 ** 9), ("sessions_limit", DEFAULT_LIMIT, 1, MAX_LIMIT)):
         raw = one(key)
@@ -173,7 +172,9 @@ class Ctx:
 
     def __init__(self, cur):
         self.cur = cur
-        self.today = cur.today_pacific()
+        self.zone = cur.local_zone()          # the host's zone, resolved once per request
+        self.tz = cur.zone_name(self.zone)
+        self.today = cur.today_local(self.zone)
         self.days = cur.ledger_days()
         self.parents = cur.build_subagent_parent_map()
         self.sub_ids = dict(cur.SUBMAP_LEDGER_SUBS)
@@ -212,16 +213,20 @@ def fingerprint(ctx, level, start):
     mtime past the end, so it leaves the set and the count drops). Subagent parents: the resolved
     parent (or none) of every subagent id that has spend in the period, so a parent found later
     invalidates exactly the periods it affects. The report script's size/mtime is included.
+    The zone name is part of it: a host zone change re-buckets every closed period.
     The agent set is NOT part of it: entries are agent-independent, the set is applied on read.
     shortcut: a session file CREATED after the period ended is ignored (it cannot change a closed
     period's ledger rows).
     """
     cur = ctx.cur
     end = cur.period_end(level, start)
-    end_ts = datetime.datetime(end.year, end.month, end.day, tzinfo=ZoneInfo(cur.PACIFIC)).timestamp()
+    end_ts = datetime.datetime(end.year, end.month, end.day, tzinfo=ctx.zone).timestamp()
     parts, newest, subs = [], 0.0, {}
+    # Day files are named by the zone they were written in, so a period can hold records of the file
+    # before its start and of its end day (see collect()).
+    lo_file = (start - datetime.timedelta(days=1)).isoformat()
     for ds in ctx.days:
-        if not start.isoformat() <= ds < end.isoformat():
+        if not lo_file <= ds <= end.isoformat():
             continue
         name = ds + ".jsonl"
         try:
@@ -234,7 +239,7 @@ def fingerprint(ctx, level, start):
             subs[sid] = ctx.parents.get(sid)
     sess, wf, sub = (_count_before(m, end_ts) for m in (ctx.sess, ctx.wf, ctx.sub))
     newest = max(newest, sess[1], wf[1], sub[1])
-    key = json.dumps([CACHE_VERSION, level, start.isoformat(), parts, sess, wf, sub, sorted(subs.items()), ctx.code],
+    key = json.dumps([CACHE_VERSION, level, start.isoformat(), ctx.tz, parts, sess, wf, sub, sorted(subs.items()), ctx.code],
                      sort_keys=True)
     return hashlib.sha256(key.encode()).hexdigest(), newest
 
@@ -256,12 +261,12 @@ def period_fp(ctx, level, start):
         fp, n = fingerprint(ctx, "month", ms)
         fps.append(fp)
         newest = max(newest, n)
-    return hashlib.sha256(json.dumps([CACHE_VERSION, "year", start.year, fps]).encode()).hexdigest(), newest
+    return hashlib.sha256(json.dumps([CACHE_VERSION, "year", start.year, ctx.tz, fps]).encode()).hexdigest(), newest
 
 
-def _fresh(cur, start, end, hourly):
-    cur._HEADERS = None  # re-read session headers
-    return cur.collect(start, end, hourly)
+def _fresh(ctx, start, end, hourly):
+    ctx.cur._HEADERS = None  # re-read session headers
+    return ctx.cur.collect(start, end, hourly, ctx.zone)
 
 
 def _closed_agg(ctx, level, start):
@@ -270,7 +275,7 @@ def _closed_agg(ctx, level, start):
     pid = cur.period_id(level, start)
     agg = _cache_read(level, pid, fp)
     if agg is None:
-        agg = _fresh(cur, start, cur.period_end(level, start), level == "week")
+        agg = _fresh(ctx, start, cur.period_end(level, start), level == "week")
         if agg["day"]:  # an empty period (before the ledger starts) is free to rebuild
             _cache_write(level, pid, fp, agg)
     return agg
@@ -284,7 +289,7 @@ def get_agg(ctx, level, start):
     if level != "year":
         if is_closed(ctx, level, start):
             return _closed_agg(ctx, level, start)
-        return _fresh(cur, start, cur.period_end(level, start), level == "week")
+        return _fresh(ctx, start, cur.period_end(level, start), level == "week")
     parts = []
     for ms in _months(start.year):
         if ms > ctx.today:
@@ -292,7 +297,7 @@ def get_agg(ctx, level, start):
         if is_closed(ctx, "month", ms):
             parts.append(_closed_agg(ctx, "month", ms))
         else:
-            parts.append(_fresh(cur, ms, cur.period_end("month", ms), False))
+            parts.append(_fresh(ctx, ms, cur.period_end("month", ms), False))
     agg = cur.merge_aggs(parts)
     agg["start"], agg["end"] = start.isoformat(), cur.period_end("year", start).isoformat()
     return agg
@@ -310,7 +315,7 @@ def view_of(ctx, level, start, closed, fp, agents):
     if base is None:
         agg = get_agg(ctx, level, start)
         cur.set_agent_set(agents)
-        base = cur.data_json(cur.view_data(agg, level))
+        base = cur.data_json(cur.view_data(agg, level, ctx.today))
         end = cur.period_end(level, start)
         base.update({"range": level, "start": start.isoformat(), "end": end.isoformat(),
                      "resolution": {"week": "hour", "month": "day", "year": "month"}[level],
@@ -326,7 +331,7 @@ def view_of(ctx, level, start, closed, fp, agents):
     data = dict(base)
     lo, hi = cur.period_bounds(level, ctx.today, ctx.days)
     data.update({"earliest": cur.period_id(level, lo), "latest": cur.period_id(level, hi),
-                 "today": ctx.today.isoformat(), "first_day": ctx.days[0] if ctx.days else None})
+                 "today": ctx.today.isoformat(), "tz": ctx.tz, "first_day": ctx.days[0] if ctx.days else None})
     return data
 
 
@@ -372,7 +377,7 @@ def period_etag(level, start, offset, limit):
         agents = _agent_set(cur)
         lo, hi = cur.period_bounds(level, ctx.today, ctx.days)
         # earliest/latest/today are part of the body, so they are part of the validator.
-        return _etag(level, start, fp, ",".join(agents), lo, hi, ctx.today, offset, limit), newest
+        return _etag(level, start, fp, ",".join(agents), lo, hi, ctx.today, ctx.tz, offset, limit), newest
 
 
 def build_data(level, start, offset=0, limit=DEFAULT_LIMIT):
@@ -386,7 +391,7 @@ def build_data(level, start, offset=0, limit=DEFAULT_LIMIT):
             agents = _agent_set(cur)
             view = view_of(ctx, level, start, True, fp, agents)
             lo, hi = cur.period_bounds(level, ctx.today, ctx.days)
-            etag = _etag(level, start, fp, ",".join(agents), lo, hi, ctx.today, offset, limit)
+            etag = _etag(level, start, fp, ",".join(agents), lo, hi, ctx.today, ctx.tz, offset, limit)
             return page_of(view, offset, limit), etag, newest, True
         data = page_of(view_of(ctx, level, start, False, None, _agent_set(cur)), offset, limit)
     body = json.dumps(data).encode("utf-8")

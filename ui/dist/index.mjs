@@ -19,6 +19,7 @@ const STR = {
   next: { week: "Next week", month: "Next month", year: "Next year" },
   thisPeriod: { week: "This week", month: "This month", year: "This year" },
   intro: "Credit spend recorded by this gateway only; excludes IDE, CLI and web use.",
+  zoneNote: "Days and hours are in {tz}.",
   creditsThis: { week: "Credits this week", month: "Credits this month", year: "Credits this year" },
   activeDays: "Active days",
   avgPerActive: "Average per active day",
@@ -317,7 +318,7 @@ const query = (req, extra) => `${BASE}/data?range=${req.level}` + (req.start ? `
 
 export default function CreditUsage() {
   const api = useAppApi();
-  // req.start null = the current period of that level (the server knows today in Pacific time).
+  // req.start null = the current period of that level (the server knows today in the host zone).
   const [req, setReq] = useState({ level: "month", start: null });
   const [state, setState] = useState({ loading: true });
   const [more, setMore] = useState({ rows: [], next: undefined, busy: false, error: null });
@@ -408,7 +409,8 @@ export default function CreditUsage() {
     h("div", { className: "cu-bar-top", "data-testid": "cu-bar" },
       h("div", { className: "cu-title" }, title), nav),
     h("div", { className: "cu-intro" },
-      h("span", null, STR.intro),
+      h("span", null,
+        STR.intro + (d && d.tz ? " " + STR.zoneNote.replace("{tz}", d.tz) : "")),
       h(Btn, { disabled: isLatest, onClick: () => go(level, null) }, STR.thisPeriod[level])),
     state.error && h(Card, null, h("div", { style: { color: "var(--danger)" } }, STR.loadError + state.error)),
     !d && !state.error && h(Card, null, h(ContentSkeleton, { rows: 6 })),

@@ -101,7 +101,8 @@ def _wire(kind, tmp_path, monkeypatch, real_copy=None):
         monkeypatch.setattr(cur, "SESSIONS_DIR", w["sessions"])
         monkeypatch.setattr(cur, "WF_RUNS_DIR", w["workflows"])
         monkeypatch.setattr(cur, "SUBAGENTS_DIR", w["subagents"])
-    monkeypatch.setattr(cur, "today_pacific", lambda: TODAY)
+    monkeypatch.setenv("TZ", "America/Los_Angeles")   # the synthetic ledger is written in Pacific time
+    monkeypatch.setattr(cur, "today_local", lambda zone=None: TODAY)
     monkeypatch.setattr(server, "CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.setattr(cur, "SUBMAP_CACHE", None)
     monkeypatch.setattr(cur, "AGENT_TOTALS_CACHE", None)
@@ -342,7 +343,7 @@ def test_memo_does_not_freeze_latest_today_or_earliest(env, monkeypatch):
     a, *_ = server.build_data("week", start)
     assert a["latest"] == "2026-12-07" and a["today"] == "2026-12-08" and a["earliest"] <= "2026-11-30"
     assert server._VIEWS                                  # the memo is in use
-    monkeypatch.setattr(cur, "today_pacific", lambda: D(2026, 12, 14))      # next week
+    monkeypatch.setattr(cur, "today_local", lambda zone=None: D(2026, 12, 14))      # next week
     b, etag_b, *_ = server.build_data("week", start)
     assert b["latest"] == "2026-12-14" and b["today"] == "2026-12-14"
     assert a["latest"] != b["latest"]
@@ -354,7 +355,7 @@ def test_memo_does_not_freeze_latest_today_or_earliest(env, monkeypatch):
     assert c["first_day"] == "2026-06-01" and c["earliest"] == "2026-06-01"
     # the validator follows the body
     other = server.period_etag("week", start, 0, 100)[0]
-    monkeypatch.setattr(cur, "today_pacific", lambda: D(2026, 12, 21))
+    monkeypatch.setattr(cur, "today_local", lambda zone=None: D(2026, 12, 21))
     assert server.period_etag("week", start, 0, 100)[0] != other
 
 
@@ -414,7 +415,7 @@ def test_status_order_and_etag_per_range(http_server):
 
 def test_closed_year_etag_and_304_without_computing(http_server, monkeypatch):
     p = http_server
-    monkeypatch.setattr(cur, "today_pacific", lambda: D(2027, 1, 5))      # 2026 is now a closed year
+    monkeypatch.setattr(cur, "today_local", lambda zone=None: D(2027, 1, 5))      # 2026 is now a closed year
     q = "/api/data?range=year&start=2026"
     s, h, body = GET(p, q)
     assert s == 200 and h["cache-control"] == "private, max-age=0, must-revalidate"
@@ -617,3 +618,100 @@ def test_standalone_script_output_matches_saved_copy(tmp_path):
                        env={**os.environ, "CREDIT_USAGE_SUBMAP_CACHE": "", "CREDIT_USAGE_AGENT_TOTALS_CACHE": ""})
     assert r.returncode == 0 and "11,048.43 credits over 20 active of 30 days" in r.stdout
     assert out.read_bytes() == open(base, "rb").read()
+
+
+# (i) the host's local zone ---------------------------------------------------------------------------------
+LA, TOKYO, LONDON = "America/Los_Angeles", "Asia/Tokyo", "Europe/London"
+ZONE_RECORDS = [   # (day file, ts as written, credits). Files are named by the writer's (Pacific) day.
+    ("2026-11-30", "2026-11-30T20:00:00-08:00", 2.0),   # Pacific Mon Nov 30 20:00 = Tokyo Dec 1 13:00
+    ("2026-12-06", "2026-12-06T23:30:00-08:00", 5.0),   # Pacific Sunday night = Tokyo Monday 16:30
+    ("2026-12-07", "2026-12-07T10:00:00-08:00", 3.0),   # Pacific Mon 10:00 = Tokyo Tue 03:00
+    ("2026-12-07", "2026-12-08T01:00:00Z", 4.0),        # Z suffix: Pacific Mon 17:00 = Tokyo Tue 10:00
+    ("2026-12-08", "2026-12-08T09:00:00", 1.0),         # naive: wall clock of whatever zone is in use
+]
+
+
+def _zone_world(tmp_path, monkeypatch, records, tz):
+    ledger, _ = _fake_world(tmp_path, monkeypatch)
+    for day, ts, credits in records:
+        with open(os.path.join(cur.LEDGER_DIR, f"{day}.jsonl"), "a") as fh:
+            fh.write(json.dumps({"ts": ts, "slot": "cron:x", "agent": "a", "credits": credits, "surface": "cron"}) + "\n")
+    monkeypatch.setenv("TZ", tz)
+    cur._HEADERS = None
+
+
+def _days(tz, start=D(2026, 11, 1), end=D(2027, 1, 1), hourly=False):
+    agg = cur.collect(start, end, hourly)
+    return agg, {d: round(sum(v["agent"].values()), 2) for d, v in agg["day"].items()}
+
+
+def test_same_ledger_two_zones_moves_days_but_not_the_total(tmp_path, monkeypatch):
+    _zone_world(tmp_path, monkeypatch, ZONE_RECORDS, LA)
+    _, la = _days(LA)
+    assert la == {"2026-11-30": 2.0, "2026-12-06": 5.0, "2026-12-07": 7.0, "2026-12-08": 1.0}
+    monkeypatch.setenv("TZ", TOKYO)
+    _, tk = _days(TOKYO)
+    assert tk == {"2026-12-01": 2.0, "2026-12-07": 5.0, "2026-12-08": 8.0}   # naive 09:00 stays on Dec 8
+    monkeypatch.setenv("TZ", LONDON)
+    _, ld = _days(LONDON)
+    assert ld == {"2026-12-01": 2.0, "2026-12-07": 8.0, "2026-12-08": 5.0}
+    assert sum(la.values()) == sum(tk.values()) == sum(ld.values()) == 15.0
+
+
+def test_month_and_week_boundaries_follow_the_zone(tmp_path, monkeypatch):
+    _zone_world(tmp_path, monkeypatch, ZONE_RECORDS, LA)
+    assert cur.collect(D(2026, 11, 1), D(2026, 12, 1))["day"].keys() == {"2026-11-30"}
+    monkeypatch.setenv("TZ", TOKYO)
+    assert cur.collect(D(2026, 11, 1), D(2026, 12, 1))["day"] == {}              # Nov 30 20:00 Pacific is December in Tokyo
+    # the Sunday-night record: last hour of the Pacific week of Nov 30, first week of Tokyo's Dec 7
+    monkeypatch.setenv("TZ", LA)
+    wk = cur.collect(D(2026, 11, 30), D(2026, 12, 7), True)
+    assert wk["hour"].keys() == {"2026-11-30T20", "2026-12-06T23"}
+    assert cur.collect(D(2026, 12, 7), D(2026, 12, 14), True)["hour"].keys() == {"2026-12-07T10", "2026-12-07T17", "2026-12-08T09"}
+    monkeypatch.setenv("TZ", TOKYO)
+    assert cur.collect(D(2026, 11, 30), D(2026, 12, 7), True)["hour"].keys() == {"2026-12-01T13"}
+    assert cur.collect(D(2026, 12, 7), D(2026, 12, 14), True)["hour"].keys() == {
+        "2026-12-07T16", "2026-12-08T03", "2026-12-08T10", "2026-12-08T09"}
+
+
+def test_dst_days(tmp_path, monkeypatch):
+    recs = [("2026-11-01", "2026-11-01T01:30:00-07:00", 1.0), ("2026-11-01", "2026-11-01T01:30:00-08:00", 2.0),  # fall back
+            ("2027-03-14", "2027-03-14T01:30:00-08:00", 1.0), ("2027-03-14", "2027-03-14T03:30:00-07:00", 2.0)]  # spring forward
+    _zone_world(tmp_path, monkeypatch, recs, LA)
+    fall = cur.collect(D(2026, 10, 26), D(2026, 11, 2), True)
+    assert fall["hour"]["2026-11-01T01"]["agent"] == {"a": 3.0}                    # the repeated hour is one bar, twice as tall
+    assert len(cur.slot_keys("week", D(2026, 10, 26))[0]) == 168                  # a week is always 168 keys
+    spring = cur.collect(D(2027, 3, 8), D(2027, 3, 15), True)
+    assert spring["hour"].keys() == {"2027-03-14T01", "2027-03-14T03"} and "2027-03-14T02" not in spring["hour"]
+    assert len(cur.slot_keys("week", D(2027, 3, 8))[0]) == 168
+    assert round(sum(v["agent"]["a"] for v in spring["day"].values()), 2) == 3.0   # the 23-hour day loses nothing
+    # the same instants seen from London (no DST change on these days apart from Europe's own)
+    monkeypatch.setenv("TZ", LONDON)
+    assert sum(v["agent"]["a"] for v in cur.collect(D(2026, 10, 31), D(2026, 11, 3))["day"].values()) == 3.0
+
+
+def test_zone_resolution(monkeypatch):
+    monkeypatch.setenv("TZ", TOKYO)
+    assert cur.zone_name() == TOKYO and cur.today_local().isoformat() == datetime.datetime.now(cur.local_zone()).date().isoformat()
+    monkeypatch.setenv("TZ", "Not/AZone")           # falls through to /etc/localtime or the system offset
+    assert cur.zone_name()
+    monkeypatch.setenv("TZ", ":" + LONDON)          # a leading colon is the POSIX spelling of "a file name"
+    assert cur.zone_name() == LONDON
+
+
+def test_zone_is_in_the_cache_key_and_the_payload(syn, monkeypatch):
+    monkeypatch.setenv("TZ", LA)
+    la, etag_la, _, _ = server.build_data("month", D(2026, 11, 1))
+    assert la["tz"] == LA and la["total"] == synthetic_total("2026-11")
+    ctx = server.Ctx(cur)
+    fp_la = server.fingerprint(ctx, "month", D(2026, 11, 1))[0]
+    monkeypatch.setenv("TZ", TOKYO)
+    tk, etag_tk, _, _ = server.build_data("month", D(2026, 11, 1))
+    assert tk["tz"] == TOKYO and tk["total"] != la["total"]                      # not the Pacific bucket served from the cache
+    assert server.fingerprint(server.Ctx(cur), "month", D(2026, 11, 1))[0] != fp_la and etag_tk != etag_la
+    monkeypatch.setenv("TZ", LA)
+    again, etag_again, _, _ = server.build_data("month", D(2026, 11, 1))
+    assert again["total"] == la["total"] and etag_again == etag_la
+    whole = [server.build_data("year", D(2026, 1, 1))[0]["total"] for _ in (0,)]
+    monkeypatch.setenv("TZ", TOKYO)
+    assert server.build_data("year", D(2026, 1, 1))[0]["total"] == whole[0]      # a whole year does not move
