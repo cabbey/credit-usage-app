@@ -58,6 +58,7 @@ const STR = {
   barColour: "bar colour in the effort row",
   loadError: "Could not load the report: ",
   openPrefix: "Open ",
+  instanceChart: "instance",
   introMerged: "Credit spend summed across the selected instances; each one reports only what its own gateway recorded.",
   nodes: {
     label: "Instances",
@@ -467,6 +468,11 @@ export default function CreditUsage() {
     const peak = Math.max(0, ...slots);
     return { avg: d.active ? d.total / d.active : 0, peak, peakAt: peak > 0 ? slotName(d.resolution, d.keys[slots.indexOf(peak)]) : "" };
   }, [d]);
+  // Spend by instance: only when more than one instance contributed. Slots follow the order of d.nodes.
+  const instanceChart = d && d.merged ? {
+    name: STR.instanceChart,
+    categories: d.nodes.filter((n) => n.ok).map((n, i) => ({ name: n.name, slot: i % SLOTS.length, total: n.total })),
+  } : null;
   const agentChart = d && d.charts.find((c) => c.name === "agent");
   const agentItems = d ? (d.agent_order || []).map((name) => {
     const c = agentChart && agentChart.categories.find((k) => k.name === name);
@@ -537,7 +543,7 @@ export default function CreditUsage() {
       h(Card, null,
         h(CardTitle, null, STR.glance[level]),
         h("div", { className: "cu-lab" }, STR.glanceSub[level] + STR.glanceTail),
-        h("div", { className: "cu-pies" }, d.charts.map((c) =>
+        h("div", { className: "cu-pies" }, [...d.charts, ...(instanceChart ? [instanceChart] : [])].map((c) =>
           h(Pie, { key: c.name, chart: c, level, off: off[c.name] || none, onToggle: toggle(c.name) })))),
       d.charts.map((c) => {
         const [ttl, sub, what] = STR.sections[c.name] || [c.name, "", c.name];
