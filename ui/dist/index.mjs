@@ -189,7 +189,7 @@ const CSS = `
 .cu-chip{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--border);border-radius:999px;padding:3px 6px 3px 10px;
  background:var(--card);color:var(--text);font:inherit;cursor:pointer;white-space:nowrap}
 .cu-chip[aria-checked=true]{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent);color:var(--text-strong)}
-.cu-chip.fixed{cursor:default;padding-right:10px}
+.cu-chip.cu-self{cursor:default;padding-right:10px}
 .cu-chip:focus-visible,.cu-x:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
 .cu-chip .cu-x{border:0;background:none;color:var(--muted);cursor:pointer;font:inherit;padding:0 4px;border-radius:999px}
 .cu-chip .cu-x:hover{color:var(--danger)}
@@ -197,7 +197,7 @@ const CSS = `
 .cu-form label{display:flex;flex-direction:column;gap:2px;font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
 .cu-form input{font:inherit;font-size:14px;text-transform:none;letter-spacing:0;padding:6px 8px;border-radius:6px;
  border:1px solid var(--border-strong,var(--border));background:var(--bg);color:var(--text)}
-.cu-form .row{display:flex;gap:8px;align-items:center}
+.cu-form .cu-row{display:flex;gap:8px;align-items:center}
 .cu-note{font-size:13px;color:var(--muted)}
 .cu-warn{font-size:13px;color:var(--warn)}
 .cu-err{font-size:13px;color:var(--danger)}
@@ -394,7 +394,7 @@ function NodeBar({ api, nodes, sel, setSel, reload, info }) {
     h("div", { className: "cu-nodes", role: "group", "aria-label": S.pickerLabel },
       h("span", { className: "cu-lab" }, S.label),
       h("div", { className: "cu-peers" },
-      h("span", { className: "cu-chip fixed", title: S.local },
+      h("span", { className: "cu-chip cu-self", title: S.local },
         nodes ? nodes.local.name : "\u2026", h("span", { className: "cu-note" }, "(" + S.local + ")")),
       nodes && nodes.peers.map((p) => h("span", { key: p.id, className: "cu-chip", role: "checkbox", "aria-checked": sel.has(p.id), tabIndex: 0, title: p.url,
         onClick: () => toggle(p.id),
@@ -411,7 +411,7 @@ function NodeBar({ api, nodes, sel, setSel, reload, info }) {
       h("label", null, S.name, h("input", { value: form.name, onChange: set("name"), placeholder: S.namePh, maxLength: 40, required: true })),
       h("label", null, S.url, h("input", { value: form.url, onChange: set("url"), placeholder: S.urlPh, required: true, inputMode: "url", autoComplete: "off" })),
       h("label", null, S.token, h("input", { value: form.token, onChange: set("token"), placeholder: S.tokenPh, required: true, type: "password", autoComplete: "off" })),
-      h("div", { className: "row" }, h(Btn, { primary: true, type: "submit", disabled: busy }, busy ? S.saving : S.save))),
+      h("div", { className: "cu-row" }, h(Btn, { primary: true, type: "submit", disabled: busy }, busy ? S.saving : S.save))),
     share && h("div", { className: "cu-note" },
       h("div", null, S.shareBody.replace("{port}", String(share.port))),
       h("div", { className: "cu-mono" }, S.shareName + share.name),
