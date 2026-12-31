@@ -19,7 +19,7 @@ Or use Apps > Library in the dashboard. Install and enable from the dashboard, o
 
 ## Permissions
 
-The app declares only `permissions.api`: `/apps/credit-usage-app/api` and `/apps/credit-usage-app/api/*`, its own backend. It declares no events, MCP tools, storage or cron. When you tick a peer instance, the backend makes an outbound HTTP request to the URL you saved for it; nothing is sent anywhere else. The backend reads the gateway's usage ledger and session files under `~/.kiro/crew/` on your machine.
+The app declares only `permissions.api`: `/apps/credit-usage-app/api` and `/apps/credit-usage-app/api/*`, its own backend. It declares no events, MCP tools, storage or cron. When you tick a peer instance, the backend makes an outbound HTTP request to the URL you saved for it. While you share, it also listens on the host's Tailscale address for token-holding peers. The backend reads the gateway's usage ledger and session files under `~/.kiro/crew/` on your machine.
 
 ## Behavior
 
@@ -40,9 +40,18 @@ The bar at the top of the page lists this instance and the peers you added. This
 
 To add instance B to instance A's page:
 
-1. On B, open the page and choose **Share this instance**. It shows B's backend port and share token.
-2. Make B's backend reachable from A, for example `ssh -L 9101:127.0.0.1:<port> <B>` run on A. The backend listens on 127.0.0.1 only.
-3. On A, choose **Add instance** and enter a name, `http://127.0.0.1:9101` and B's token.
+1. On B, choose **Share this instance**. B starts listening on its Tailscale address and shows a share URL (`http://100.x.y.z:<port>`) and a token, each with a Copy button.
+2. On A, choose **Add instance** and paste B's URL and token.
+3. When A's first read reaches B, B records the connection, keeps listening after the panel closes, and starts that listener again whenever the app starts. If no instance connects while the panel is open, B stops listening when the panel closes (or a minute after the page goes away). **Stop sharing** turns it off.
+
+Without Tailscale, the panel says why it could not listen. A can then reach B through any URL that gets to B's backend, for example `ssh -L 9101:127.0.0.1:<port> <B>` and `http://127.0.0.1:9101`.
+
+The share listener:
+
+- binds only the host's Tailscale IPv4 address (found from the route to 100.100.100.100, then `tailscale ip -4`), never the LAN or a wildcard;
+- serves only `GET /api/instance`, and only with the share token; anything else is 404 or 401, and only a request with a valid token counts as a connection;
+- keeps the port it picked the first time (in `share-listener.json` in the app's data dir, mode 0600, with the last 10 peers' addresses), so a peer's saved URL survives restarts;
+- uses plain HTTP, since Tailscale already encrypts the link. Anyone on your tailnet with the token can read the data; tailnet ACLs can narrow that.
 
 Notes:
 
@@ -70,10 +79,13 @@ GET    /apps/credit-usage-app/api/instance?range=&start=   this instance's aggre
 GET    /apps/credit-usage-app/api/nodes                    this instance and the saved peers (no tokens)
 POST   /apps/credit-usage-app/api/peers                    {"name", "url", "token"}
 DELETE /apps/credit-usage-app/api/peers/<id>
-GET    /apps/credit-usage-app/api/share                    this backend's port and share token
+GET    /apps/credit-usage-app/api/share                    open the Share panel: start the share listener; its URL, the token
+GET    /apps/credit-usage-app/api/share/status             the panel's heartbeat
+POST   /apps/credit-usage-app/api/share/close              the panel closed: stop unless a peer connected
+POST   /apps/credit-usage-app/api/share/stop               stop sharing
 ```
 
-`/api/instance` also answers a request that carries `Authorization: Bearer <share token>` on the backend's own port; that is how another instance reads it.
+`/api/instance` also answers a request that carries `Authorization: Bearer <share token>`, on the share listener or on the backend's own loopback port; that is how another instance reads it.
 
 The JSON holds `range`, `start`, `end` (exclusive), `resolution` (`hour`, `day`, `month`), `keys` and `labels` (one per bar), `cumulative`, `charts`, `agent_order`, `sessions`, `total`, `active`, `ndays`, `earliest`, `latest` (period ids for this range), `first_day`, `today`, and `sessions_total`, `sessions_offset`, `sessions_limit`, `sessions_next` (null on the last page).
 

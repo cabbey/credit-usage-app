@@ -17,7 +17,11 @@ GET /api/instance?range=&start=      this instance's full-fidelity aggregate for
                                      (accepts the gateway signature OR `Authorization: Bearer <share token>`)
 GET /api/nodes                       local node, saved peers (no tokens)
 POST /api/peers {name,url,token}     add a peer;  DELETE /api/peers/<id> removes it
-GET /api/share                       this backend's port and share token, for adding it as a peer elsewhere
+GET /api/share                       opens the Share panel: starts the Tailscale share listener (see share.py)
+                                     and returns its URL, this backend's port and the share token
+GET /api/share/status                the panel's heartbeat (keeps an ephemeral listener alive)
+POST /api/share/close                the panel closed: stop the listener unless a peer connected
+POST /api/share/stop                 stop sharing: turn persistence off and stop the listener
 
 Closed periods are cached on disk as full-fidelity aggregates (see "Cache"); the current period is
 always recomputed. Every route but /health requires the gateway's X-KiroCrew-Proxy signature.
@@ -39,6 +43,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 import nodes
+import share
 
 PORT = int(os.environ.get("PORT", 9100))
 APP_NAME = os.environ.get("KIROCREW_APP_NAME", "credit-usage-app")
@@ -517,6 +522,33 @@ def verify_share(handler):
 MAX_POST = 8 * 1024
 
 
+def serve_instance(handler, url):
+    """Answer GET /api/instance on `handler` (the loopback Handler or the tailnet listener's)."""
+    try:
+        cur = _load_report()
+        level, start, _, _ = parse_request(cur, parse_qs(url.query))
+        body = json.dumps(instance_blob(level, start)).encode("utf-8")
+        code = 200
+    except ValueError as e:
+        body, code = json.dumps({"error": str(e)}).encode(), 400
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
+        body, code = b'{"error":"internal error"}', 500
+    handler.send_response(code)
+    handler.send_header("Content-Type", "application/json")
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("Content-Length", str(len(body)))
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
+SHARE = share.ShareListener(_data_dir(), STORE.share_token, serve_instance)
+
+
+def share_payload(status):
+    return {"name": nodes.node_name(), "port": PORT, "token": STORE.share_token(), "tailnet": status}
+
+
 class Handler(BaseHTTPRequestHandler):
     timeout = 10  # socket timeout: an idle or half-sent request cannot hold a thread forever
 
@@ -530,12 +562,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(401, b'{"error":"unauthorized"}', "application/json")
         try:
             if url.path.endswith("/instance"):
-                return self._instance(url)
+                return serve_instance(self, url)
+            if url.path.endswith("/share/status"):
+                return self._json(200, share_payload(SHARE.open()))
             if url.path.endswith("/nodes"):
+                st = SHARE.status()
                 return self._json(200, {"local": {"id": nodes.LOCAL_ID, "name": nodes.node_name()},
-                                        "peers": STORE.public()})
+                                        "peers": STORE.public(),
+                                        "sharing": {"listening": st["listening"], "persistent": st["persistent"]}})
             if url.path.endswith("/share"):
-                return self._json(200, {"name": nodes.node_name(), "port": PORT, "token": STORE.share_token()})
+                return self._json(200, share_payload(SHARE.open()))
             if url.path.endswith("/data"):
                 return self._data(url)
         except ValueError as e:
@@ -552,6 +588,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not verify(self, "POST", body):
             return self._json(401, {"error": "unauthorized"})
+        if url.path.endswith("/share/close"):
+            return self._json(200, share_payload(SHARE.close()))
+        if url.path.endswith("/share/stop"):
+            return self._json(200, share_payload(SHARE.stop_sharing()))
         if not url.path.endswith("/peers"):
             return self._json(404, {"error": "not found"})
         try:
@@ -587,11 +627,6 @@ class Handler(BaseHTTPRequestHandler):
 
     def _json(self, code, obj):
         return self._send(code, json.dumps(obj).encode("utf-8"), "application/json")
-
-    def _instance(self, url):
-        cur = _load_report()
-        level, start, _, _ = parse_request(cur, parse_qs(url.query))
-        return self._json(200, instance_blob(level, start))
 
     def _data(self, url):
         q = parse_qs(url.query)
@@ -638,4 +673,5 @@ class Server(ThreadingHTTPServer):
 
 if __name__ == "__main__":
     print(f"{APP_NAME} backend on port {PORT}")
+    SHARE.resume()
     Server(("127.0.0.1", PORT), Handler).serve_forever()

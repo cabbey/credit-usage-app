@@ -16,12 +16,16 @@ import pytest
 
 from test_ranges import D, GET, cur, server, syn  # noqa: F401 - `syn` is a fixture; importing it puts backend/ on sys.path
 import nodes  # noqa: E402
+import share  # noqa: E402
 
 
 @pytest.fixture()
 def store(tmp_path, monkeypatch):
     st = nodes.PeerStore(str(tmp_path / "appdata"))
     monkeypatch.setattr(server, "STORE", st)
+    # the tailnet listener binds loopback in tests (no Tailscale needed)
+    sh = share.ShareListener(st.dir, st.share_token, server.serve_instance, find_ip=lambda: ("127.0.0.1", None))
+    monkeypatch.setattr(server, "SHARE", sh)
     nodes._peer_cache.clear()
     yield st
     nodes._peer_cache.clear()
@@ -164,6 +168,8 @@ def test_peers_post_delete_nodes_share(port, store):
     assert REQ(port, "DELETE", "/api/peers/" + p["id"])[0] == 404
     s, sh = REQ(port, "GET", "/api/share")
     assert s == 200 and sh["port"] == server.PORT and sh["token"] == store.share_token()
+    assert sh["tailnet"]["listening"] and sh["tailnet"]["url"].startswith("http://127.0.0.1:")
+    REQ(port, "POST", "/api/share/close")
 
 
 def test_oversized_post_is_refused(port):
@@ -228,7 +234,7 @@ def test_unknown_node_is_a_400(port, store):
 def test_peer_reply_must_be_an_instance_blob(port, store):
     # a peer that answers with a plain /api/data payload (wrong shape) is rejected, not merged
     class Odd(server.Handler):
-        def _instance(self, url):
+        def do_GET(self):
             return self._json(200, {"v": 1, "instance": {}, "agg": {"day": 1}})
     srv = server.Server(("127.0.0.1", 0), Odd)
     threading.Thread(target=srv.serve_forever, daemon=True).start()

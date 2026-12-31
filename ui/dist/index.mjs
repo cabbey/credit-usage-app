@@ -67,15 +67,23 @@ const STR = {
     add: "Add instance",
     cancel: "Cancel",
     remove: "Remove ",
-    name: "Name", url: "Backend URL", token: "Share token",
-    namePh: "dev box", urlPh: "http://127.0.0.1:9101", tokenPh: "paste the token from that instance's Share panel",
+    name: "Name", url: "Share URL", token: "Share token",
+    namePh: "dev box", urlPh: "http://100.x.y.z:port", tokenPh: "paste the token from that instance's Share panel",
     save: "Add",
     saving: "Adding\u2026",
-    addHint: "URL of the other instance's app backend as reachable from this machine (for example an SSH port-forward to the port its Share panel shows) and its share token.",
+    addHint: "Open Share this instance on the other instance and paste its share URL and token here. Without Tailscale, use any URL that reaches that instance's backend from this machine, such as an SSH port-forward.",
     share: "Share this instance",
     shareHide: "Hide share details",
-    shareBody: "To add this instance on another one, open that instance's Credit Spend Reporting page, choose Add instance, and enter a URL that reaches this backend (127.0.0.1 port {port}, for example through an SSH port-forward) with this token. The token lets whoever holds it read this instance's spend data; it is shown only here.",
-    shareName: "Name: ", sharePort: "Port: ", shareToken: "Token: ",
+    shareOn: "Share this instance (sharing on)",
+    shareBody: "On the other instance, open Credit Spend Reporting, choose Add instance, and paste this URL and token. The token lets whoever holds it read this instance's spend data, session titles included; it is shown only here.",
+    shareUrl: "Share URL", shareToken: "Token",
+    copy: "Copy", copied: "Copied",
+    waiting: "Listening on your Tailscale address and waiting for another instance to connect. If none connects before you close this panel, sharing stops.",
+    persistent: "Connected: {peers}. The listener stays on and starts again with the app until you stop sharing.",
+    lastSeen: "{addr}, last read {when}",
+    stop: "Stop sharing",
+    stopped: "Sharing is stopped. Close and reopen this panel to share again.",
+    noTailnet: "Could not share over Tailscale: {why}. Another instance can still reach this backend through an SSH port-forward to 127.0.0.1 port {port}.",
     failed: "Could not read {name}: ",
     unreadable: "Could not load instances: ",
     tzDiffer: "Instances in different time zones bucket their days in their own zone ({zones}); a day label here is each instance's own local date.",
@@ -202,6 +210,10 @@ const CSS = `
 .cu-warn{font-size:13px;color:var(--warn)}
 .cu-err{font-size:13px;color:var(--danger)}
 .cu-mono{font-family:ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
+.cu-share{display:flex;flex-direction:column;gap:8px;max-width:760px;padding:12px;border:1px solid var(--border);border-radius:8px;background:var(--card);color:var(--text)}
+.cu-kv{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.cu-kv .k{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;min-width:6.5rem}
+.cu-kv code{font-family:ui-monospace,Menlo,monospace;font-size:13px;padding:3px 6px;border-radius:4px;background:var(--bg);color:var(--text-strong);overflow-wrap:anywhere}
 @media (max-width:640px){.cu-bar-top{flex-wrap:wrap}.cu-title{flex:1 1 100%;font-size:1.2rem}.cu-nav{margin-left:0;width:100%;justify-content:space-between}}
 `;
 
@@ -359,6 +371,34 @@ function SessionTable({ rows, agentItems, level }) {
 const errText = (e) => String((e && e.body) || (e && e.message) || e);
 const jsonErr = (e) => { const t = errText(e); try { return JSON.parse(t).error || t; } catch { return t; } };
 
+function CopyRow({ label, value }) {
+  const [done, setDone] = useState(false);
+  const copy = () => {
+    const ok = () => { setDone(true); setTimeout(() => setDone(false), 1500); };
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(value).then(ok, () => {});
+  };
+  return h("div", { className: "cu-kv" },
+    h("span", { className: "k" }, label), h("code", null, value),
+    h(Btn, { onClick: copy, "aria-label": STR.nodes.copy + " " + label }, done ? STR.nodes.copied : STR.nodes.copy));
+}
+
+function SharePanel({ share, stopSharing }) {
+  const S = STR.nodes, t = share.tailnet || {};
+  const peers = (t.peers || []).map((p) => S.lastSeen.replace("{addr}", p.addr).replace("{when}", p.last)).join("; ");
+  return h("div", { className: "cu-share", "data-testid": "cu-share" },
+    t.listening
+      ? h(Fragment, null,
+          h("div", null, S.shareBody),
+          h(CopyRow, { label: S.shareUrl, value: t.url }),
+          h(CopyRow, { label: S.shareToken, value: share.token }),
+          h("div", { className: t.persistent ? "" : "cu-note" }, t.persistent ? S.persistent.replace("{peers}", peers || "an instance") : S.waiting))
+      : !t.error ? h("div", { className: "cu-note" }, S.stopped)
+      : h(Fragment, null,
+          h("div", { className: "cu-warn" }, S.noTailnet.replace("{why}", t.error).replace("{port}", String(share.port))),
+          h(CopyRow, { label: S.shareToken, value: share.token })),
+    t.persistent && h("div", null, h(Btn, { onClick: stopSharing }, S.stop)));
+}
+
 // Instance picker: this instance is always included; any saved peer can be ticked on. Selection lives
 // in the page (a reload goes back to this instance only). Peers are saved by the backend.
 function NodeBar({ api, nodes, sel, setSel, reload, info }) {
@@ -385,9 +425,25 @@ function NodeBar({ api, nodes, sel, setSel, reload, info }) {
       .catch((x) => setErr(jsonErr(x)));
   };
   const toggleShare = () => {
-    if (share) return setShare(null);
+    if (share) {
+      setShare(null);
+      return api.post(`${BASE}/share/close`).then(reload).catch(() => {});
+    }
     api.get(`${BASE}/share`).then(setShare).catch((x) => setErr(jsonErr(x)));
   };
+  // While the panel is open: heartbeat (the backend stops an ephemeral listener after 60s without one)
+  // and pick up a peer connecting. Closing it, or leaving the page, tells the backend.
+  const open = share != null;
+  useEffect(() => {
+    if (!open) return undefined;
+    const t = setInterval(() => api.get(`${BASE}/share/status`).then((v) => setShare((cur) => (cur ? v : cur))).catch(() => {}), 10000);
+    return () => clearInterval(t);
+  }, [open]);
+  const openRef = useRef(false);
+  openRef.current = open;
+  useEffect(() => () => { if (openRef.current) api.post(`${BASE}/share/close`).catch(() => {}); }, []);
+  const stopSharing = () => api.post(`${BASE}/share/stop`).then((v) => { setShare(v); return reload(); }).catch((x) => setErr(jsonErr(x)));
+  const sharingOn = nodes && nodes.sharing && nodes.sharing.persistent;
   const failed = (info || []).filter((n) => !n.ok);
   const zones = [...new Set((info || []).filter((n) => n.ok && n.tz).map((n) => n.tz))];
   return h("div", { style: { display: "flex", flexDirection: "column", gap: 8 }, "data-testid": "cu-nodes" },
@@ -405,18 +461,14 @@ function NodeBar({ api, nodes, sel, setSel, reload, info }) {
       ),
       h("div", { className: "cu-acts" },
       h(Btn, { onClick: () => { setAdding(!adding); setErr(null); } }, adding ? S.cancel : "+ " + S.add),
-      h(Btn, { onClick: toggleShare }, share ? S.shareHide : S.share))),
+      h(Btn, { onClick: toggleShare }, share ? S.shareHide : sharingOn ? S.shareOn : S.share))),
     adding && h("form", { className: "cu-form", onSubmit: save },
       h("div", { className: "cu-note" }, S.addHint),
       h("label", null, S.name, h("input", { value: form.name, onChange: set("name"), placeholder: S.namePh, maxLength: 40, required: true })),
       h("label", null, S.url, h("input", { value: form.url, onChange: set("url"), placeholder: S.urlPh, required: true, inputMode: "url", autoComplete: "off" })),
       h("label", null, S.token, h("input", { value: form.token, onChange: set("token"), placeholder: S.tokenPh, required: true, type: "password", autoComplete: "off" })),
       h("div", { className: "cu-row" }, h(Btn, { primary: true, type: "submit", disabled: busy }, busy ? S.saving : S.save))),
-    share && h("div", { className: "cu-note" },
-      h("div", null, S.shareBody.replace("{port}", String(share.port))),
-      h("div", { className: "cu-mono" }, S.shareName + share.name),
-      h("div", { className: "cu-mono" }, S.sharePort + share.port),
-      h("div", { className: "cu-mono" }, S.shareToken + share.token)),
+    share && h(SharePanel, { share, stopSharing }),
     err && h("div", { className: "cu-err" }, err),
     failed.map((n) => h("div", { key: n.id, className: "cu-warn" }, S.failed.replace("{name}", n.name) + n.error)),
     zones.length > 1 && h("div", { className: "cu-note" }, S.tzDiffer.replace("{zones}", zones.join(", "))));
