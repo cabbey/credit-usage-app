@@ -121,6 +121,41 @@ def test_merge_nodes_sums_days_and_keeps_sessions_apart(syn):
     assert nodes.agg_total(agg) == pytest.approx(nodes.agg_total(cur.collect(D(2026, 11, 1), D(2026, 12, 1))))
 
 
+def _with_users(agg, mapping, labels):
+    """A copy of `agg` whose user keys are renamed by `mapping`, with `labels` as user_labels."""
+    out = json.loads(json.dumps(agg))
+    for store in ("day", "hour"):
+        for d in out[store].values():
+            u = {}
+            for k, v in d["user"].items():
+                u[mapping.get(k, k)] = u.get(mapping.get(k, k), 0.0) + v
+            d["user"] = u
+    out["user_rows"] = {mapping.get(k, k): v for k, v in out["user_rows"].items()}
+    out["user_labels"] = labels
+    return out
+
+
+def test_merge_nodes_joins_the_same_email_under_different_keys(syn):
+    agg = cur.collect(D(2026, 11, 1), D(2026, 12, 1))
+    users = sorted({u for d in agg["day"].values() for u in d["user"]})
+    assert users
+    a = _with_users(agg, {u: "U025512J8" for u in users}, {"U025512J8": "Cabbey@SmugMug.com (U025512J8)"})
+    b = _with_users(agg, {u: "local-app" for u in users}, {"local-app": "cabbey@smugmug.com (local-app)"})
+    c = _with_users(agg, {u: "bot-1" for u in users}, {"bot-1": "a robot (bot-1)"})
+    m = nodes.merge_nodes([(nodes.LOCAL_ID, "me", a), ("p-00000001", "far", b), ("p-00000002", "x", c)])
+    us = {u for d in m["day"].values() for u in d["user"]}
+    assert us == {"U025512J8", "bot-1"}
+    assert m["user_labels"]["U025512J8"] == "Cabbey@SmugMug.com"
+    assert m["user_labels"]["bot-1"] == "a robot (bot-1)"                 # no email: stays as it was
+    tot = sum(d["user"]["U025512J8"] for d in m["day"].values())
+    assert tot == pytest.approx(2 * nodes.agg_total(agg), abs=0.05)
+    assert "local-app" not in m["user_rows"] and set(m["user_rows"]) == {"U025512J8", "bot-1"}
+    # a single instance's labels are untouched
+    solo = nodes.merge_nodes([(nodes.LOCAL_ID, "me", a), ("p-00000002", "x", c)])
+    assert solo["user_labels"]["U025512J8"] == "Cabbey@SmugMug.com (U025512J8)"
+    assert nodes.person_of("U1", "x@y.z (U1)") == "x@y.z" and nodes.person_of("U1", "scheduled (cron)") is None
+
+
 def test_rank_agents_uses_the_merged_totals(syn):
     agg = cur.collect(D(2026, 11, 1), D(2026, 12, 1))
     ranked = nodes.rank_agents(agg, 3)

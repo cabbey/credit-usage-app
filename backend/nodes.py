@@ -227,6 +227,15 @@ def agg_total(agg):
     return round(sum(sum(d["agent"].values()) for d in agg["day"].values()), 2)
 
 
+def person_of(key, label):
+    """The person a user key stands for, for matching users across instances: the email in its label,
+    lowercased, or None. Labels look like 'cabbey@smugmug.com (U025512J8)' or 'cabbey@smugmug.com'."""
+    name = (label or "").strip()
+    if name.endswith(f" ({key})"):
+        name = name[: -len(key) - 3].strip()
+    return name.lower() if "@" in name and " " not in name else None
+
+
 def merge_nodes(parts):
     """Sum the full-fidelity aggregates of the SAME period taken on several instances.
 
@@ -234,11 +243,15 @@ def merge_nodes(parts):
     dimension. A real session (titled) is renamed `<node id>:<key>` and labelled with its instance, so
     two instances' `chat-3` stay two rows and their fork/worker links keep pointing at the right row.
     The fixed buckets ("(cron)", "(taskrunner)", ...) keep their key and combine across instances.
+    Users are matched by person: the same email on two instances is one user even when the keys differ
+    (a Slack id on one install, a local-app id on another). The merged user keeps the first key seen and
+    is labelled by the email alone. Users with no email stay apart.
     This differs from collect.merge_aggs, which joins ADJACENT periods and refuses overlapping days.
     """
     first = parts[0][2]
     out = {"start": first["start"], "end": first["end"], "hourly": any(a.get("hourly") for _, _, a in parts),
            "day": {}, "hour": {}, "user_labels": {}, "user_rows": {}, "sessions": {}, "links": {}}
+    person_keys = {}   # email -> user keys seen for it, first one is the merged key
     for nid, name, agg in parts:
         local = nid == LOCAL_ID
 
@@ -246,12 +259,27 @@ def merge_nodes(parts):
             s = _t.get(key)
             return key if local or (s is not None and not s["titled"]) else f"{_p}:{key}"
 
+        umap = {}
+        for u in set(agg["user_labels"]) | set(agg["user_rows"]) | {u for d in agg["day"].values() for u in d["user"]}:
+            who = person_of(u, agg["user_labels"].get(u, u))
+            if who is None:
+                umap[u] = u
+                continue
+            keys = person_keys.setdefault(who, [])
+            if u not in keys:
+                keys.append(u)
+            umap[u] = keys[0]
         for store in ("day", "hour"):
             for k, d in agg[store].items():
+                d = dict(d, user={})
+                for u, v in agg[store][k]["user"].items():
+                    d["user"][umap[u]] = d["user"].get(umap[u], 0.0) + v
                 _add_into(out[store].setdefault(k, {}), d)
-        out["user_labels"].update(agg["user_labels"])
+        for u, lab in agg["user_labels"].items():
+            out["user_labels"].setdefault(umap[u], lab)
         for u, rows in agg["user_rows"].items():
-            out["user_rows"][u] = sorted(set(out["user_rows"].get(u, ())) | {rk(r) for r in rows})
+            cu = umap[u]
+            out["user_rows"][cu] = sorted(set(out["user_rows"].get(cu, ())) | {rk(r) for r in rows})
         for child, (kind, parent) in agg["links"].items():
             out["links"][rk(child)] = [kind, rk(parent)]
         for key, s in agg["sessions"].items():
@@ -270,6 +298,10 @@ def merge_nodes(parts):
             if s["start_ts"] and (not t["start_ts"] or s["start_ts"] < t["start_ts"]):
                 t["start_ts"] = s["start_ts"]
             t["titled"] = t["titled"] or s["titled"]
+    for who, keys in person_keys.items():
+        if len(keys) > 1:  # one person under several keys: label by the email alone
+            lab = out["user_labels"].get(keys[0], who)
+            out["user_labels"][keys[0]] = lab[: -len(keys[0]) - 3].strip() if lab.endswith(f" ({keys[0]})") else lab
     return out
 
 

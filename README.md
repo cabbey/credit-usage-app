@@ -58,6 +58,7 @@ Notes:
 - Why not the Remote Crew list: the hub's peer proxy forwards only the remote chat surface and refuses app routes, and an app backend holds no credential for another gateway, so a peer is the other app backend's own URL plus its share token. The token lets its holder read that instance's spend data (period aggregates, session titles included) and nothing else.
 - Each instance buckets its days in its own host time zone. Instances in different zones are merged by their local date labels and the page says so.
 - The navigation bounds (earliest, latest) are this instance's. A peer with no data for a period adds nothing.
+- Users are matched by the email in their label, so one person under different ids on two installs (a Slack id, `local-app`) is one user.
 - Session rows from a peer are labelled with its name. Fork and worker nesting stays within an instance.
 - The agents broken out in the charts are the top 8 of the merged period, so colours can differ from the single-instance view.
 - Peer replies are cached for 30 seconds, so paging and quick re-clicks do not refetch.
