@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.0
+
+- New: summarize across instances. A bar at the top of the page lists this instance (always included) and any saved peer instances as toggle chips; by default only this instance is shown. Ticking a peer fetches its data and sums it into the page (every chart, the stat cards and the session table). A peer that cannot be reached, rejects the token or answers with something else is named under the bar and left out; the rest still renders.
+- New API: `GET /api/instance?range=&start=` returns this instance's full-fidelity aggregate for one period as one JSON blob (`{"v": 1, "instance": {...}, "range", "start", "agg"}`). It accepts the gateway signature or `Authorization: Bearer <share token>`; the share token opens nothing else. `GET /api/data` takes `nodes=local,<peer id>,...` (unknown id: 400); without it the response is unchanged. `GET /api/nodes`, `POST /api/peers {name,url,token}`, `DELETE /api/peers/<id>` and `GET /api/share` manage peers and show this instance's port and token.
+- Merging: day and hour buckets add per agent, surface, model and user. A real session from a peer is its own row, labelled `(<instance>)`, so two instances' chats never collide; fixed buckets such as `(cron)` combine. The agents broken out are the top 8 of the merged period.
+- Peers live in `~/.kiro/crew/apps/credit-usage-app/data/peers.json` (mode 0600; tokens are never returned by the API). A peer is the base URL of another instance's app backend as reachable from this machine plus that instance's share token. Redirects are not followed, so the token only goes to the URL you typed. Remote Crew entries are not used because the hub's peer proxy forwards only the remote chat surface and refuses app routes.
+- `POST`/`DELETE` requests are now signature-checked over their body.
+- Tests: peer registry, merge, `/api/instance` auth, merged week, month and year, paging, a failing peer, a wrong-shape reply, and a redirecting peer.
+
 ## 0.4.3
 
 - Changed: all day, hour, week, month and year bucketing, "today", the cumulative-line stop and the earliest/latest bounds now use the local time zone of the gateway host (resolved on every request from `$TZ`, `/etc/localtime`, `/etc/timezone`, then the system UTC offset) instead of America/Los_Angeles. Weeks still run Monday to Sunday.

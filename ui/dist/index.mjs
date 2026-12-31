@@ -1,7 +1,7 @@
 // Credit Spend Reporting page. Plain ESM, no build step: react, the app SDK and its
 // ui components come from the dashboard import map. The backend returns JSON
-// (GET /api/data?range=week|month|year&start=...); every chart is inline SVG coloured
-// from the host theme tokens.
+// (GET /api/data?range=week|month|year&start=...&nodes=<peer ids>); every chart is inline SVG coloured
+// from the host theme tokens. The instance bar at the top picks which instances' data is summed.
 import { createElement as h, Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { useAppApi } from "@kirocrew/app-sdk";
 import { Card, CardTitle, Btn, StatCard, ContentSkeleton } from "@kirocrew/app-sdk/ui";
@@ -58,6 +58,27 @@ const STR = {
   barColour: "bar colour in the effort row",
   loadError: "Could not load the report: ",
   openPrefix: "Open ",
+  introMerged: "Credit spend summed across the selected instances; each one reports only what its own gateway recorded.",
+  nodes: {
+    label: "Instances",
+    local: "this instance",
+    pickerLabel: "Instances to include",
+    add: "Add instance",
+    cancel: "Cancel",
+    remove: "Remove ",
+    name: "Name", url: "Backend URL", token: "Share token",
+    namePh: "dev box", urlPh: "http://127.0.0.1:9101", tokenPh: "paste the token from that instance's Share panel",
+    save: "Add",
+    saving: "Adding\u2026",
+    addHint: "URL of the other instance's app backend as reachable from this machine (for example an SSH port-forward to the port its Share panel shows) and its share token.",
+    share: "Share this instance",
+    shareHide: "Hide share details",
+    shareBody: "To add this instance on another one, open that instance's Credit Spend Reporting page, choose Add instance, and enter a URL that reaches this backend (127.0.0.1 port {port}, for example through an SSH port-forward) with this token. The token lets whoever holds it read this instance's spend data; it is shown only here.",
+    shareName: "Name: ", sharePort: "Port: ", shareToken: "Token: ",
+    failed: "Could not read {name}: ",
+    unreadable: "Could not load instances: ",
+    tzDiffer: "Instances in different time zones bucket their days in their own zone ({zones}); a day label here is each instance's own local date.",
+  },
 };
 
 const pad = (n) => String(n).padStart(2, "0");
@@ -160,6 +181,24 @@ const CSS = `
 .cu-intro button{flex:none}
 .cu-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}
 .cu-more{display:flex;align-items:center;gap:12px;margin-top:12px;color:var(--muted);font-size:13px}
+.cu-nodes{display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:14px;color:var(--text)}
+.cu-nodes .cu-lab{margin:0 4px 0 0;align-self:center}
+.cu-chip{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--border);border-radius:999px;padding:3px 6px 3px 10px;
+ background:var(--card);color:var(--text);font:inherit;cursor:pointer}
+.cu-chip[aria-checked=true]{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent);color:var(--text-strong)}
+.cu-chip.fixed{cursor:default;padding-right:10px}
+.cu-chip:focus-visible,.cu-x:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.cu-chip .cu-x{border:0;background:none;color:var(--muted);cursor:pointer;font:inherit;padding:0 4px;border-radius:999px}
+.cu-chip .cu-x:hover{color:var(--danger)}
+.cu-form{display:flex;flex-direction:column;gap:8px;max-width:640px}
+.cu-form label{display:flex;flex-direction:column;gap:2px;font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+.cu-form input{font:inherit;font-size:14px;text-transform:none;letter-spacing:0;padding:6px 8px;border-radius:6px;
+ border:1px solid var(--border-strong,var(--border));background:var(--bg);color:var(--text)}
+.cu-form .row{display:flex;gap:8px;align-items:center}
+.cu-note{font-size:13px;color:var(--muted)}
+.cu-warn{font-size:13px;color:var(--warn)}
+.cu-err{font-size:13px;color:var(--danger)}
+.cu-mono{font-family:ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
 @media (max-width:640px){.cu-bar-top{flex-wrap:wrap}.cu-title{flex:1 1 100%;font-size:1.2rem}.cu-nav{margin-left:0;width:100%;justify-content:space-between}}
 `;
 
@@ -314,6 +353,69 @@ function SessionTable({ rows, agentItems, level }) {
         })))));
 }
 
+const errText = (e) => String((e && e.body) || (e && e.message) || e);
+const jsonErr = (e) => { const t = errText(e); try { return JSON.parse(t).error || t; } catch { return t; } };
+
+// Instance picker: this instance is always included; any saved peer can be ticked on. Selection lives
+// in the page (a reload goes back to this instance only). Peers are saved by the backend.
+function NodeBar({ api, nodes, sel, setSel, reload, info }) {
+  const [adding, setAdding] = useState(false);
+  const [form, setForm] = useState({ name: "", url: "", token: "" });
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState(null);
+  const [share, setShare] = useState(null);   // null = hidden, object = shown
+  const S = STR.nodes;
+  const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
+  const toggle = (id) => setSel((s) => { const n = new Set(s); n.has(id) ? n.delete(id) : n.add(id); return n; });
+  const save = (e) => {
+    e.preventDefault();
+    if (busy) return;
+    setBusy(true); setErr(null);
+    api.post(`${BASE}/peers`, form)
+      .then((p) => { setForm({ name: "", url: "", token: "" }); setAdding(false); setSel((s) => new Set(s).add(p.id)); return reload(); })
+      .catch((x) => setErr(jsonErr(x)))
+      .finally(() => setBusy(false));
+  };
+  const remove = (p) => {
+    api.del(`${BASE}/peers/${p.id}`)
+      .then(() => { setSel((s) => { const n = new Set(s); n.delete(p.id); return n; }); return reload(); })
+      .catch((x) => setErr(jsonErr(x)));
+  };
+  const toggleShare = () => {
+    if (share) return setShare(null);
+    api.get(`${BASE}/share`).then(setShare).catch((x) => setErr(jsonErr(x)));
+  };
+  const failed = (info || []).filter((n) => !n.ok);
+  const zones = [...new Set((info || []).filter((n) => n.ok && n.tz).map((n) => n.tz))];
+  return h("div", { style: { display: "flex", flexDirection: "column", gap: 8 }, "data-testid": "cu-nodes" },
+    h("div", { className: "cu-nodes", role: "group", "aria-label": S.pickerLabel },
+      h("span", { className: "cu-lab" }, S.label),
+      h("span", { className: "cu-chip fixed", title: S.local },
+        nodes ? nodes.local.name : "\u2026", h("span", { className: "cu-note" }, "(" + S.local + ")")),
+      nodes && nodes.peers.map((p) => h("span", { key: p.id, className: "cu-chip", role: "checkbox", "aria-checked": sel.has(p.id), tabIndex: 0, title: p.url,
+        onClick: () => toggle(p.id),
+        onKeyDown: (e) => { if (e.key === " " || e.key === "Enter") { e.preventDefault(); toggle(p.id); } } },
+        (sel.has(p.id) ? "\u2713 " : "") + p.name,
+        h("button", { type: "button", className: "cu-x", "aria-label": S.remove + p.name, title: S.remove + p.name,
+          onClick: (e) => { e.stopPropagation(); remove(p); } }, "\u00d7"))),
+      h(Btn, { onClick: () => { setAdding(!adding); setErr(null); } }, adding ? S.cancel : "+ " + S.add),
+      h(Btn, { onClick: toggleShare }, share ? S.shareHide : S.share)),
+    adding && h("form", { className: "cu-form", onSubmit: save },
+      h("div", { className: "cu-note" }, S.addHint),
+      h("label", null, S.name, h("input", { value: form.name, onChange: set("name"), placeholder: S.namePh, maxLength: 40, required: true })),
+      h("label", null, S.url, h("input", { value: form.url, onChange: set("url"), placeholder: S.urlPh, required: true, inputMode: "url", autoComplete: "off" })),
+      h("label", null, S.token, h("input", { value: form.token, onChange: set("token"), placeholder: S.tokenPh, required: true, type: "password", autoComplete: "off" })),
+      h("div", { className: "row" }, h(Btn, { primary: true, type: "submit", disabled: busy }, busy ? S.saving : S.save))),
+    share && h("div", { className: "cu-note" },
+      h("div", null, S.shareBody.replace("{port}", String(share.port))),
+      h("div", { className: "cu-mono" }, S.shareName + share.name),
+      h("div", { className: "cu-mono" }, S.sharePort + share.port),
+      h("div", { className: "cu-mono" }, S.shareToken + share.token)),
+    err && h("div", { className: "cu-err" }, err),
+    failed.map((n) => h("div", { key: n.id, className: "cu-warn" }, S.failed.replace("{name}", n.name) + n.error)),
+    zones.length > 1 && h("div", { className: "cu-note" }, S.tzDiffer.replace("{zones}", zones.join(", "))));
+}
+
 const query = (req, extra) => `${BASE}/data?range=${req.level}` + (req.start ? `&start=${req.start}` : "") + (extra || "");
 
 export default function CreditUsage() {
@@ -323,6 +425,16 @@ export default function CreditUsage() {
   const [state, setState] = useState({ loading: true });
   const [more, setMore] = useState({ rows: [], next: undefined, busy: false, error: null });
   const [off, setOff] = useState({});
+  const [nodes, setNodes] = useState(null);         // { local, peers } from GET /nodes
+  const [sel, setSel] = useState(() => new Set());  // selected peer ids; this instance is always included
+  const [nodesErr, setNodesErr] = useState(null);
+  const loadNodes = () => api.get(`${BASE}/nodes`).then((n) => { setNodes(n); setNodesErr(null); })
+    .catch((e) => setNodesErr(String((e && e.body) || (e && e.message) || e)));
+  useEffect(() => { loadNodes(); }, []);
+  // Only peers that still exist are sent; the key changes the request, so toggling reloads the page.
+  const peerIds = nodes ? nodes.peers.filter((p) => sel.has(p.id)).map((p) => p.id).sort() : [];
+  const nodesKey = peerIds.join(",");
+  const nodesQ = nodesKey ? `&nodes=local,${nodesKey}` : "";
 
   const seq = useRef(0);  // bumped whenever the request changes; a late "Load more" for an older one is dropped
 
@@ -331,11 +443,11 @@ export default function CreditUsage() {
     seq.current += 1;
     setMore({ rows: [], next: undefined, busy: false, error: null });
     setState((s) => ({ ...s, loading: true, error: null }));
-    api.get(query(req))
+    api.get(query(req, nodesQ))
       .then((data) => { if (live) setState({ data }); })
       .catch((e) => live && setState({ error: String((e && e.body) || (e && e.message) || e) }));
     return () => { live = false; };
-  }, [req.level, req.start]);
+  }, [req.level, req.start, nodesKey]);
 
   const d = state.data;
   const level = d ? d.range : req.level;
@@ -391,7 +503,7 @@ export default function CreditUsage() {
     const mine = seq.current;
     const current = () => seq.current === mine;
     setMore((m) => ({ ...m, busy: true, error: null }));
-    api.get(query(req, `&sessions_offset=${next}`))
+    api.get(query(req, `${nodesQ}&sessions_offset=${next}`))
       .then((p) => current() && setMore((m) => ({ rows: [...m.rows, ...p.sessions], next: p.sessions_next, busy: false, error: null })))
       .catch((e) => current() && setMore((m) => ({ ...m, busy: false, error: String((e && e.body) || (e && e.message) || e) })));
   };
@@ -410,8 +522,10 @@ export default function CreditUsage() {
       h("div", { className: "cu-title" }, title), nav),
     h("div", { className: "cu-intro" },
       h("span", null,
-        STR.intro + (d && d.tz ? " " + STR.zoneNote.replace("{tz}", d.tz) : "")),
+        (d && d.merged ? STR.introMerged : STR.intro) + (d && d.tz ? " " + STR.zoneNote.replace("{tz}", d.tz) : "")),
       h(Btn, { disabled: isLatest, onClick: () => go(level, null) }, STR.thisPeriod[level])),
+    nodesErr && h("div", { className: "cu-err" }, STR.nodes.unreadable + nodesErr),
+    h(NodeBar, { api, nodes, sel, setSel, reload: loadNodes, info: d && d.nodes }),
     state.error && h(Card, null, h("div", { style: { color: "var(--danger)" } }, STR.loadError + state.error)),
     !d && !state.error && h(Card, null, h(ContentSkeleton, { rows: 6 })),
     d && h("div", { style: { display: "flex", flexDirection: "column", gap: 16, opacity: state.loading ? 0.6 : 1 } },

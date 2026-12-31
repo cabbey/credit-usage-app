@@ -2,7 +2,7 @@
 
 Credit Spend Reporting is a Kiro Crew app that shows credit spend by week, month or year: stat cards, four "at a glance" pies, stacked bar charts with a cumulative line (hourly for a week, daily for a month, monthly for a year), and a session table. A Week | Month | Year switch and arrows move between periods.
 
-It reports only what this gateway's local usage ledger recorded. Credit spend not associated with this gateway (the Kiro IDE, kiro-cli outside Crew, Kiro web UIs) is not included.
+By default it reports only what this gateway's local usage ledger recorded; other instances can be added and summed in (see Multiple instances). Credit spend not associated with this gateway (the Kiro IDE, kiro-cli outside Crew, Kiro web UIs) is not included.
 
 ## Install
 
@@ -19,7 +19,7 @@ Or use Apps > Library in the dashboard. Install and enable from the dashboard, o
 
 ## Permissions
 
-The app declares only `permissions.api`: `/apps/credit-usage-app/api` and `/apps/credit-usage-app/api/*`, its own backend. It declares no events, MCP tools, storage, cron or network access. The backend reads the gateway's usage ledger and session files under `~/.kiro/crew/` on your machine.
+The app declares only `permissions.api`: `/apps/credit-usage-app/api` and `/apps/credit-usage-app/api/*`, its own backend. It declares no events, MCP tools, storage or cron. When you tick a peer instance, the backend makes an outbound HTTP request to the URL you saved for it; nothing is sent anywhere else. The backend reads the gateway's usage ledger and session files under `~/.kiro/crew/` on your machine.
 
 ## Behavior
 
@@ -34,6 +34,25 @@ The app declares only `permissions.api`: `/apps/credit-usage-app/api` and `/apps
 - Requests must carry the gateway's proxy signature, except `/health`.
 - `backend/credit_usage_report.py` is bundled. Set `CREDIT_USAGE_REPORT_DIR` to load a different copy of that module.
 
+## Multiple instances
+
+The bar at the top of the page lists this instance and the peers you added. This instance is always included; tick a peer to add its data to every chart, the stat cards and the session table. Only this instance is shown on load.
+
+To add instance B to instance A's page:
+
+1. On B, open the page and choose **Share this instance**. It shows B's backend port and share token.
+2. Make B's backend reachable from A, for example `ssh -L 9101:127.0.0.1:<port> <B>` run on A. The backend listens on 127.0.0.1 only.
+3. On A, choose **Add instance** and enter a name, `http://127.0.0.1:9101` and B's token.
+
+Notes:
+
+- Why not the Remote Crew list: the hub's peer proxy forwards only the remote chat surface and refuses app routes, and an app backend holds no credential for another gateway, so a peer is the other app backend's own URL plus its share token. The token lets its holder read that instance's spend data (period aggregates, session titles included) and nothing else.
+- Each instance buckets its days in its own host time zone. Instances in different zones are merged by their local date labels and the page says so.
+- The navigation bounds (earliest, latest) are this instance's. A peer with no data for a period adds nothing.
+- Session rows from a peer are labelled with its name. Fork and worker nesting stays within an instance.
+- The agents broken out in the charts are the top 8 of the merged period, so colours can differ from the single-instance view.
+- Peer replies are cached for 30 seconds, so paging and quick re-clicks do not refetch.
+
 ## API
 
 ```
@@ -44,6 +63,17 @@ GET /apps/credit-usage-app/api/data?range=week|month|year&start=<id>&sessions_of
 - `start`: week = the Monday, `YYYY-MM-DD`; month = `YYYY-MM` (or `YYYY-MM-01`); year = `YYYY`. Default: the current period.
 - `sessions_offset` (default 0) and `sessions_limit` (default 100, 1 to 500) page the session table.
 - The old `?month=` parameter is gone.
+- `nodes`: `local,<peer id>,...` sums the listed peers into this instance's data (default: this instance only). The response then also carries `merged` and `nodes` (`id`, `name`, `ok`, `error`, `total`, `tz` per instance).
+
+```
+GET    /apps/credit-usage-app/api/instance?range=&start=   this instance's aggregate as one JSON blob
+GET    /apps/credit-usage-app/api/nodes                    this instance and the saved peers (no tokens)
+POST   /apps/credit-usage-app/api/peers                    {"name", "url", "token"}
+DELETE /apps/credit-usage-app/api/peers/<id>
+GET    /apps/credit-usage-app/api/share                    this backend's port and share token
+```
+
+`/api/instance` also answers a request that carries `Authorization: Bearer <share token>` on the backend's own port; that is how another instance reads it.
 
 The JSON holds `range`, `start`, `end` (exclusive), `resolution` (`hour`, `day`, `month`), `keys` and `labels` (one per bar), `cumulative`, `charts`, `agent_order`, `sessions`, `total`, `active`, `ndays`, `earliest`, `latest` (period ids for this range), `first_day`, `today`, and `sessions_total`, `sessions_offset`, `sessions_limit`, `sessions_next` (null on the last page).
 

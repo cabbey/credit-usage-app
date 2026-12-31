@@ -10,6 +10,15 @@ GET /api/data?range=week|month|year&start=<id>&sessions_offset=N&sessions_limit=
     day, latest = the current one). ETag + Last-Modified; honors If-None-Match / If-Modified-Since
     (304). Order of checks: 401, 400, 304, 200.
 
+GET /api/data also takes nodes=local,<peer id>,... (default: local only). Selected peers' data is fetched
+    from their GET /api/instance and summed into the local data (see nodes.py); one that fails is
+    reported in `nodes` and left out.
+GET /api/instance?range=&start=      this instance's full-fidelity aggregate for one period, as one JSON blob
+                                     (accepts the gateway signature OR `Authorization: Bearer <share token>`)
+GET /api/nodes                       local node, saved peers (no tokens)
+POST /api/peers {name,url,token}     add a peer;  DELETE /api/peers/<id> removes it
+GET /api/share                       this backend's port and share token, for adding it as a peer elsewhere
+
 Closed periods are cached on disk as full-fidelity aggregates (see "Cache"); the current period is
 always recomputed. Every route but /health requires the gateway's X-KiroCrew-Proxy signature.
 """
@@ -28,6 +37,8 @@ import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
+
+import nodes
 
 PORT = int(os.environ.get("PORT", 9100))
 APP_NAME = os.environ.get("KIROCREW_APP_NAME", "credit-usage-app")
@@ -71,6 +82,17 @@ def parse_request(cur, q):
     return level, start, nums[0], nums[1]
 
 
+def parse_nodes(q):
+    """-> sorted peer ids from nodes=local,p-1234abcd,... ('local' is always included); ValueError on an unknown id."""
+    raw = (q.get("nodes") or [""])[0]
+    ids = [t for t in (x.strip() for x in raw.split(",")) if t and t != nodes.LOCAL_ID]
+    known = {p["id"] for p in STORE.list()}
+    bad = [i for i in ids if i not in known]
+    if bad:
+        raise ValueError("unknown instance: " + ", ".join(bad[:3]))
+    return sorted(set(ids))
+
+
 # --- Cache ------------------------------------------------------------------------------------
 # Crew gives an app its own data dir, ~/.kiro/crew/apps/<name>/data/ (manager.app_data_dir). It
 # is not exported to Python backends under a documented env var, so resolve it the way the
@@ -86,6 +108,7 @@ def _data_dir():
 
 
 CACHE_DIR = os.path.join(_data_dir(), "cache")
+STORE = nodes.PeerStore(_data_dir())
 CACHE_VERSION = 2  # bump when the cached aggregate's shape changes
 # What a cache entry holds: cur.collect()'s FULL-FIDELITY aggregate (raw agent names, every
 # model/surface/user, every session row with per-day, and for weeks per-hour, credits). Nothing
@@ -307,27 +330,38 @@ def _agent_set(cur):
     return cur.discover_top_agents(cur.DEFAULT_TOP_N) or ["kirocrew"]
 
 
+def base_of(ctx, agg, level, start, agents):
+    """Chart data of one aggregate with `agents` broken out (call with LOCK held: the agent set is module state)."""
+    cur = ctx.cur
+    cur.set_agent_set(agents)
+    base = cur.data_json(cur.view_data(agg, level, ctx.today))
+    end = cur.period_end(level, start)
+    base.update({"range": level, "start": start.isoformat(), "end": end.isoformat(),
+                 "resolution": {"week": "hour", "month": "day", "year": "month"}[level],
+                 "hourly": level == "week"})
+    if level == "month":
+        base["month"] = cur.period_id(level, start)
+    return base
+
+
 def view_of(ctx, level, start, closed, fp, agents):
     """The period's payload before pagination. Bucketing happens here, with the agent set of NOW."""
     cur = ctx.cur
     key = (level, start, fp, tuple(agents)) if closed else None
     base = _VIEWS.get(key) if key else None
     if base is None:
-        agg = get_agg(ctx, level, start)
-        cur.set_agent_set(agents)
-        base = cur.data_json(cur.view_data(agg, level, ctx.today))
-        end = cur.period_end(level, start)
-        base.update({"range": level, "start": start.isoformat(), "end": end.isoformat(),
-                     "resolution": {"week": "hour", "month": "day", "year": "month"}[level],
-                     "hourly": level == "week"})
-        if level == "month":
-            base["month"] = cur.period_id(level, start)
+        base = base_of(ctx, get_agg(ctx, level, start), level, start, agents)
         if key:
             if len(_VIEWS) >= _VIEWS_MAX:
                 _VIEWS.pop(next(iter(_VIEWS)))
             _VIEWS[key] = base
-    # What depends on today and the ledger listing is applied on every call, to a copy: a memoized
-    # closed period must not keep an old "latest" after a week or month rolls over.
+    return finish_view(ctx, base, level)
+
+
+def finish_view(ctx, base, level):
+    """What depends on today and the ledger listing is applied on every call, to a copy: a memoized
+    closed period must not keep an old "latest" after a week or month rolls over."""
+    cur = ctx.cur
     data = dict(base)
     lo, hi = cur.period_bounds(level, ctx.today, ctx.days)
     data.update({"earliest": cur.period_id(level, lo), "latest": cur.period_id(level, hi),
@@ -398,6 +432,48 @@ def build_data(level, start, offset=0, limit=DEFAULT_LIMIT):
     return data, _etag("open", level, start, offset, limit, hashlib.sha256(body).hexdigest()), time.time(), False
 
 
+def instance_blob(level, start):
+    """This instance's full-fidelity aggregate for one period, as served at GET /api/instance."""
+    cur = _load_report()
+    _wire_caches(cur)
+    with LOCK:
+        ctx = Ctx(cur)
+        agg = get_agg(ctx, level, start)
+        return {"v": 1, "instance": {"name": nodes.node_name(), "tz": ctx.tz, "today": ctx.today.isoformat(),
+                                     "earliest": cur.period_id(level, cur.period_bounds(level, ctx.today, ctx.days)[0])},
+                "range": level, "start": start.isoformat(), "agg": agg}
+
+
+def build_merged(level, start, offset, limit, peer_ids):
+    """Local data plus the selected peers', summed. -> (data, etag). A peer that fails is listed in `nodes`
+    with its error and left out; the page still renders."""
+    cur = _load_report()
+    _wire_caches(cur)
+    peers = [p for p in STORE.list() if p["id"] in peer_ids]
+    got = nodes.fetch_all(peers, level, cur.period_id(level, start), _valid_agg)   # network, outside LOCK
+    with LOCK:
+        ctx = Ctx(cur)
+        local = get_agg(ctx, level, start)
+        parts = [(nodes.LOCAL_ID, nodes.node_name(), local)]
+        info = [{"id": nodes.LOCAL_ID, "name": nodes.node_name(), "ok": True, "error": None,
+                 "total": nodes.agg_total(local), "tz": ctx.tz}]
+        for p in peers:
+            blob, err = got[p["id"]]
+            if blob is None:
+                info.append({"id": p["id"], "name": p["name"], "ok": False, "error": err, "total": 0, "tz": None})
+                continue
+            parts.append((p["id"], p["name"], blob["agg"]))
+            info.append({"id": p["id"], "name": p["name"], "ok": True, "error": None,
+                         "total": nodes.agg_total(blob["agg"]), "tz": str(blob["instance"].get("tz") or "")[:64] or None})
+        merged = nodes.merge_nodes(parts) if len(parts) > 1 else local
+        agents = nodes.rank_agents(merged, cur.DEFAULT_TOP_N, prefer=_agent_set(cur)) or ["kirocrew"]
+        data = page_of(finish_view(ctx, base_of(ctx, merged, level, start, agents), level), offset, limit)
+    data["nodes"] = info
+    data["merged"] = len(parts) > 1
+    body = json.dumps(data).encode("utf-8")
+    return data, _etag("merged", level, start, offset, limit, hashlib.sha256(body).hexdigest())
+
+
 def _not_modified(handler, etag, last_mod):
     inm = handler.headers.get("If-None-Match")
     if inm:
@@ -412,7 +488,7 @@ def _not_modified(handler, etag, last_mod):
     return False
 
 
-def verify(handler):
+def verify(handler, method="GET", body=b""):
     """HMAC check of X-KiroCrew-Proxy: ts:hex(HMAC(secret, ts:method:target:sha256(body)))."""
     secret = os.environ.get("KIROCREW_PROXY_SECRET", "")
     header = handler.headers.get("X-KiroCrew-Proxy", "")
@@ -424,10 +500,21 @@ def verify(handler):
             return False
     except ValueError:
         return False
-    body_hash = hashlib.sha256(b"").hexdigest()  # GET only
-    msg = f"{ts}:GET:{handler.path}:{body_hash}".encode()
+    body_hash = hashlib.sha256(body).hexdigest()
+    msg = f"{ts}:{method}:{handler.path}:{body_hash}".encode()
     want = hmac.new(secret.encode(), msg, hashlib.sha256).hexdigest()
     return hmac.compare_digest(want, mac)
+
+
+def verify_share(handler):
+    """True when the request carries this instance's share token (a peer reading /api/instance)."""
+    auth = handler.headers.get("Authorization", "")
+    if not auth.startswith("Bearer "):
+        return False
+    return hmac.compare_digest(auth[7:].strip().encode(), STORE.share_token().encode())
+
+
+MAX_POST = 8 * 1024
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -437,27 +524,92 @@ class Handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         if url.path == "/health":
             return self._send(200, b'{"status":"ok"}', "application/json")
-        if not verify(self):
+        # A peer reads /api/instance with the share token (it reaches this backend directly, not through
+        # the gateway); everything else needs the gateway's signature.
+        if not (verify(self) or (url.path.endswith("/instance") and verify_share(self))):
             return self._send(401, b'{"error":"unauthorized"}', "application/json")
-        if url.path.endswith("/data"):
-            q = parse_qs(url.query)
-            try:
-                cur = _load_report()
-                level, start, offset, limit = parse_request(cur, q)  # 400 before any 304
-                pre = period_etag(level, start, offset, limit)  # closed period: validate without computing
-                if pre and _not_modified(self, *pre):
-                    return self._send(304, b"", "application/json", etag=pre[0], last_mod=pre[1], closed=True)
-                data, etag, last_mod, closed = build_data(level, start, offset, limit)
-            except ValueError as e:
-                return self._send(400, json.dumps({"error": str(e)}).encode(), "application/json")
-            except Exception:  # noqa: BLE001 - never drop the connection; the traceback goes to stderr
-                traceback.print_exc()
-                return self._send(500, b'{"error":"internal error"}', "application/json")
-            if _not_modified(self, etag, last_mod):
-                return self._send(304, b"", "application/json", etag=etag, last_mod=last_mod, closed=closed)
+        try:
+            if url.path.endswith("/instance"):
+                return self._instance(url)
+            if url.path.endswith("/nodes"):
+                return self._json(200, {"local": {"id": nodes.LOCAL_ID, "name": nodes.node_name()},
+                                        "peers": STORE.public()})
+            if url.path.endswith("/share"):
+                return self._json(200, {"name": nodes.node_name(), "port": PORT, "token": STORE.share_token()})
+            if url.path.endswith("/data"):
+                return self._data(url)
+        except ValueError as e:
+            return self._json(400, {"error": str(e)})
+        except Exception:  # noqa: BLE001 - never drop the connection; the traceback goes to stderr
+            traceback.print_exc()
+            return self._json(500, {"error": "internal error"})
+        self._json(404, {"error": "not found"})
+
+    def do_POST(self):
+        url = urlparse(self.path)
+        body = self._body()
+        if body is None:
+            return
+        if not verify(self, "POST", body):
+            return self._json(401, {"error": "unauthorized"})
+        if not url.path.endswith("/peers"):
+            return self._json(404, {"error": "not found"})
+        try:
+            req = json.loads(body or b"null")
+            if not isinstance(req, dict):
+                raise ValueError("body must be a JSON object")
+            return self._json(200, STORE.add(req.get("name"), req.get("url"), req.get("token")))
+        except ValueError as e:
+            return self._json(400, {"error": str(e)})
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+            return self._json(500, {"error": "internal error"})
+
+    def do_DELETE(self):
+        url = urlparse(self.path)
+        if self._body() is None:
+            return
+        if not verify(self, "DELETE"):
+            return self._json(401, {"error": "unauthorized"})
+        m = re.search(r"/peers/(p-[0-9a-f]{8})$", url.path)
+        if not m:
+            return self._json(404, {"error": "not found"})
+        removed = STORE.remove(m.group(1))
+        return self._json(200 if removed else 404, {"ok": removed})
+
+    def _body(self):
+        """The request body (<= MAX_POST), or None after answering 413/400."""
+        raw = self.headers.get("Content-Length") or "0"
+        if not raw.isdigit() or int(raw) > MAX_POST:
+            self._json(413 if raw.isdigit() else 400, {"error": "bad or oversized body"})
+            return None
+        return self.rfile.read(int(raw))
+
+    def _json(self, code, obj):
+        return self._send(code, json.dumps(obj).encode("utf-8"), "application/json")
+
+    def _instance(self, url):
+        cur = _load_report()
+        level, start, _, _ = parse_request(cur, parse_qs(url.query))
+        return self._json(200, instance_blob(level, start))
+
+    def _data(self, url):
+        q = parse_qs(url.query)
+        cur = _load_report()
+        level, start, offset, limit = parse_request(cur, q)  # 400 before any 304
+        peer_ids = parse_nodes(q)
+        if peer_ids:
+            data, etag = build_merged(level, start, offset, limit, peer_ids)
             return self._send(200, json.dumps(data).encode("utf-8"), "application/json",
-                              etag=etag, last_mod=last_mod, closed=closed)
-        self._send(404, b'{"error":"not found"}', "application/json")
+                              etag=etag, last_mod=time.time(), closed=False)
+        pre = period_etag(level, start, offset, limit)  # closed period: validate without computing
+        if pre and _not_modified(self, *pre):
+            return self._send(304, b"", "application/json", etag=pre[0], last_mod=pre[1], closed=True)
+        data, etag, last_mod, closed = build_data(level, start, offset, limit)
+        if _not_modified(self, etag, last_mod):
+            return self._send(304, b"", "application/json", etag=etag, last_mod=last_mod, closed=closed)
+        return self._send(200, json.dumps(data).encode("utf-8"), "application/json",
+                          etag=etag, last_mod=last_mod, closed=closed)
 
     def _send(self, code, body, ctype, etag=None, last_mod=None, closed=False):
         self.send_response(code)
