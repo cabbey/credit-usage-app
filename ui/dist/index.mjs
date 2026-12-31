@@ -182,10 +182,12 @@ const CSS = `
 .cu-intro button{flex:none}
 .cu-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}
 .cu-more{display:flex;align-items:center;gap:12px;margin-top:12px;color:var(--muted);font-size:13px}
-.cu-nodes{display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:14px;color:var(--text)}
-.cu-nodes .cu-lab{margin:0 4px 0 0;align-self:center}
+.cu-nodes{display:flex;flex-flow:row wrap;align-items:center;gap:8px 12px;font-size:14px;color:var(--text);min-width:0}
+.cu-nodes>*{flex:0 0 auto;max-width:100%;box-sizing:border-box}
+.cu-nodes .cu-lab{margin:0;align-self:center}
+.cu-peers,.cu-acts{display:flex;flex-flow:row wrap;align-items:center;gap:8px;min-width:0}
 .cu-chip{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--border);border-radius:999px;padding:3px 6px 3px 10px;
- background:var(--card);color:var(--text);font:inherit;cursor:pointer}
+ background:var(--card);color:var(--text);font:inherit;cursor:pointer;white-space:nowrap}
 .cu-chip[aria-checked=true]{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent);color:var(--text-strong)}
 .cu-chip.fixed{cursor:default;padding-right:10px}
 .cu-chip:focus-visible,.cu-x:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
@@ -391,6 +393,7 @@ function NodeBar({ api, nodes, sel, setSel, reload, info }) {
   return h("div", { style: { display: "flex", flexDirection: "column", gap: 8 }, "data-testid": "cu-nodes" },
     h("div", { className: "cu-nodes", role: "group", "aria-label": S.pickerLabel },
       h("span", { className: "cu-lab" }, S.label),
+      h("div", { className: "cu-peers" },
       h("span", { className: "cu-chip fixed", title: S.local },
         nodes ? nodes.local.name : "\u2026", h("span", { className: "cu-note" }, "(" + S.local + ")")),
       nodes && nodes.peers.map((p) => h("span", { key: p.id, className: "cu-chip", role: "checkbox", "aria-checked": sel.has(p.id), tabIndex: 0, title: p.url,
@@ -399,8 +402,10 @@ function NodeBar({ api, nodes, sel, setSel, reload, info }) {
         (sel.has(p.id) ? "\u2713 " : "") + p.name,
         h("button", { type: "button", className: "cu-x", "aria-label": S.remove + p.name, title: S.remove + p.name,
           onClick: (e) => { e.stopPropagation(); remove(p); } }, "\u00d7"))),
+      ),
+      h("div", { className: "cu-acts" },
       h(Btn, { onClick: () => { setAdding(!adding); setErr(null); } }, adding ? S.cancel : "+ " + S.add),
-      h(Btn, { onClick: toggleShare }, share ? S.shareHide : S.share)),
+      h(Btn, { onClick: toggleShare }, share ? S.shareHide : S.share))),
     adding && h("form", { className: "cu-form", onSubmit: save },
       h("div", { className: "cu-note" }, S.addHint),
       h("label", null, S.name, h("input", { value: form.name, onChange: set("name"), placeholder: S.namePh, maxLength: 40, required: true })),
